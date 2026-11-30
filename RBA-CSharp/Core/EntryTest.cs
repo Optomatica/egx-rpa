@@ -202,6 +202,14 @@ namespace RbaCore
             {
                 // Process every classified row (جديد / سحب / موقوف).
                 for (int i = 0; i < sheet.Rows.Count; i++) { rows.Add(sheet.Rows[i]); }
+                int alreadyCoded = 0;
+                List<OrderedDictionary> unprocessed = SheetSync.FilterUnprocessed(rows, out alreadyCoded);
+                if (alreadyCoded > 0)
+                {
+                    log("SKIP " + alreadyCoded +
+                        " row(s) already coded — الكود الموحد / NIN موجود بالفعل", "INFO");
+                }
+                rows = unprocessed;
                 rows.Sort(CompareManualFlowOrder);
                 log("operator manual flow — " + rows.Count +
                     " row(s): جديد أولاً ثم سحب (inquiry/OCR disabled)", "INFO");
@@ -219,7 +227,20 @@ namespace RbaCore
                     rows.Add(sheet.Rows[0]);
                 }
             }
-            if (rows.Count == 0) { return Fail(result, log, "sheet empty"); }
+            if (rows.Count == 0)
+            {
+                if (opt.OperatorManualFlow)
+                {
+                    result.ClientsOk = 0;
+                    result.ClientsSkipped = 0;
+                    result.ClientsTotal = 0;
+                    result.Ok = true;
+                    result.Note = "لا يوجد صف جديد — كل الصفوف مكوّدة بالفعل (الكود الموحد / NIN موجود)";
+                    log(result.Note, "INFO");
+                    return result;
+                }
+                return Fail(result, log, "sheet empty");
+            }
 
             if (opt.DoSave && !opt.ForceCompleteFlow && !opt.OperatorManualFlow)
             {

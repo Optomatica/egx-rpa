@@ -1040,6 +1040,9 @@ namespace RbaUi
                             (r.Ok ? "تم.\n" : "توقف.\n") + (r.Note ?? "") +
                             "\n\nجديد=" + r.NewCount + "  سحب=" + r.PullCount +
                             "  موقوف=" + r.SuspendedCount + "  معلّق=" + r.PendingCount +
+                            (r.AlreadyCodedCount > 0
+                                ? "  مكوّد سابقاً=" + r.AlreadyCodedCount + " (تم تخطيه)"
+                                : "") +
                             "\nالملف: " + (r.SheetPath ?? ""),
                             classifyOnly ? "استعلام" : "تكويد", MessageBoxButtons.OK,
                             r.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);

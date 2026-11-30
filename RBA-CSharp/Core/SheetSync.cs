@@ -82,6 +82,39 @@ namespace RbaCore
             throw new Exception("no client sheet found at " + xlsx + " (or " + csv + ")");
         }
 
+        // The KYC export (customer_kyc.csv / kyc_export.csv) carries the whole history,
+        // so rows coded in an earlier run come back with الكود الموحد / NIN already set.
+        // Those must never be filled into Coding a second time.
+        public static bool HasAssignedNIN(OrderedDictionary row)
+        {
+            if (row == null) { return false; }
+            string nin = CsvUtil.Get(row, "الكود الموحد", "NIN");
+            return nin != null && nin.Trim().Trim('"').Length > 0;
+        }
+
+        // Already processed = NIN filled and not a سحب row. سحب rows legitimately carry
+        // الكود الموحد copied by the classifier, and still need their pull step.
+        public static bool IsAlreadyProcessed(OrderedDictionary row)
+        {
+            if (!HasAssignedNIN(row)) { return false; }
+            return !OperatorDecision.IsPull(OperatorDecision.ReadStatus(row));
+        }
+
+        // Rows worth processing: no NIN yet (or a سحب row awaiting its pull).
+        public static List<OrderedDictionary> FilterUnprocessed(
+            List<OrderedDictionary> rows, out int alreadyCodedCount)
+        {
+            alreadyCodedCount = 0;
+            List<OrderedDictionary> keep = new List<OrderedDictionary>();
+            if (rows == null) { return keep; }
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (IsAlreadyProcessed(rows[i])) { alreadyCodedCount++; continue; }
+                keep.Add(rows[i]);
+            }
+            return keep;
+        }
+
         public static SheetUpdateResult UpdateClientSheet(string path, List<OrderedDictionary> tracking)
         {
             SheetImportResult sheet = ImportClientSheet(path);

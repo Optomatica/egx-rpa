@@ -29,6 +29,8 @@ namespace RbaCore
         public int PullCount;
         public int SuspendedCount;
         public int PendingCount;
+        // Rows skipped because الكود الموحد / NIN was already filled (coded earlier).
+        public int AlreadyCodedCount;
         public EntryTestResult Execute;
         public string Note;
     }
@@ -67,7 +69,11 @@ namespace RbaCore
             }
 
             SheetImportResult sheet = SheetSync.ImportClientSheet(sheetPath);
-            List<OrderedDictionary> rows = ClientsWithNationalId(sheet.Rows);
+            int alreadyCoded = 0;
+            List<OrderedDictionary> rows = SheetSync.FilterUnprocessed(
+                ClientsWithNationalId(sheet.Rows), out alreadyCoded);
+            result.AlreadyCodedCount = alreadyCoded;
+            LogAlreadyCoded(alreadyCoded, log);
             result.Total = rows.Count;
             CountDecisions(rows, result);
 
@@ -90,7 +96,10 @@ namespace RbaCore
                     return result;
                 }
                 sheet = SheetSync.ImportClientSheet(sheetPath);
-                rows = ClientsWithNationalId(sheet.Rows);
+                rows = SheetSync.FilterUnprocessed(
+                    ClientsWithNationalId(sheet.Rows), out alreadyCoded);
+                result.AlreadyCodedCount = alreadyCoded;
+                LogAlreadyCoded(alreadyCoded, log);
                 CountDecisions(rows, result);
                 SftpInbox.PushSheetToInbox(cfg, sheetPath, log);
                 if (!done && result.PendingCount > 0)
@@ -106,7 +115,8 @@ namespace RbaCore
                 SftpInbox.PushSheetToInbox(cfg, sheetPath, log);
                 result.Ok = true;
                 result.Note = "classify done — New=" + result.NewCount +
-                    " Pull=" + result.PullCount + " Suspended=" + result.SuspendedCount;
+                    " Pull=" + result.PullCount + " Suspended=" + result.SuspendedCount +
+                    " AlreadyCoded=" + result.AlreadyCodedCount;
                 return result;
             }
 
@@ -115,6 +125,18 @@ namespace RbaCore
                 SftpInbox.PushSheetToInbox(cfg, sheetPath, log);
                 result.Note = "لا يزال هناك عملاء بلا قرار";
                 log(result.Note, "WARN");
+                return result;
+            }
+
+            if (result.Total == 0)
+            {
+                SftpInbox.PushSheetToInbox(cfg, sheetPath, log);
+                result.Ok = true;
+                result.Note = result.AlreadyCodedCount > 0
+                    ? "لا يوجد عملاء جدد — " + result.AlreadyCodedCount +
+                      " صف مكوّد سابقاً (الكود الموحد / NIN موجود)"
+                    : "الشيت لا يحتوي صفوفاً صالحة";
+                log(result.Note, "INFO");
                 return result;
             }
 
@@ -293,6 +315,14 @@ namespace RbaCore
             return true;
         }
 
+        private static void LogAlreadyCoded(int count, Action<string, string> log)
+        {
+            if (count > 0)
+            {
+                log("تخطي " + count + " صف(s) تم تكويدها سابقاً — الكود الموحد / NIN موجود بالفعل", "INFO");
+            }
+        }
+
         private static string FirstExistingSheet(params string[] paths)
         {
             if (paths == null) { return ""; }
@@ -310,6 +340,8 @@ namespace RbaCore
             for (int i = 0; i < sheet.Rows.Count; i++)
             {
                 OrderedDictionary row = sheet.Rows[i];
+                // Already coded in an earlier run — never re-fill it.
+                if (SheetSync.IsAlreadyProcessed(row)) { continue; }
                 string st = OperatorDecision.ReadStatus(row);
                 if (wantNew && OperatorDecision.IsNew(st)) { return row; }
                 if (wantPull && OperatorDecision.IsPull(st))
