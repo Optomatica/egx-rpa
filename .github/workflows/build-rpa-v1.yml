@@ -1,0 +1,82 @@
+name: Build RPA-V1
+
+# The product is a .NET Framework 4.x WinForms EXE built by two .cmd scripts that
+# hardcode %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe (see
+# RBA-CSharp\build-rpa-v1.cmd). Those scripts are the project definition — there is
+# no .csproj/.sln — so this job just runs them on a Windows runner and ships the
+# resulting payload folder as an artifact. No tests exist in this repo.
+
+on:
+  workflow_dispatch: # manual: Actions -> Build RPA-V1 -> Run workflow
+  push:
+    tags:
+      - "v*" # tagging v1.0.0 also produces a build
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: csc.exe build + payload package
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          # The build scripts abort with "csc.exe not found" without this exact path.
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
+          "csc:      $csc"
+          "version:  " + (Get-Item $csc).VersionInfo.ProductVersion
+          "os:       $env:RUNNER_OS / $env:PROCESSOR_ARCHITECTURE"
+
+      # build-rpa-v1.cmd substitutes __CODING_REPLICA__ with CodingReplica.exe, so the
+      # fake-Coding stand-in must exist first or the payload points at a missing path.
+      - name: Build CodingReplica (fake-Coding stand-in)
+        shell: cmd
+        run: RBA-CSharp\CodingReplica\build-replica.cmd
+
+      # Produces ..\RPA-V1-Setup\RPA-V1.exe and ..\RPA-V1-Setup.zip.
+      # Note: on a clean runner %LOCALAPPDATA%\RPA-V1\config does not exist, so no
+      # developer click-map leaks into the payload (that copy step is skipped).
+      - name: Build RPA-V1.exe + RPA-V1-Setup.zip
+        shell: cmd
+        run: RBA-CSharp\build-rpa-v1.cmd
+
+      - name: Verify artifacts
+        shell: pwsh
+        run: |
+          $exe  = "RPA-V1-Setup/RPA-V1.exe"
+          $zip  = "RPA-V1-Setup.zip"
+          $rep  = "RBA-CSharp/CodingReplica-Setup/CodingReplica.exe"
+          foreach ($p in @($exe, $zip, $rep)) {
+            if (-not (Test-Path $p)) { throw "missing expected artifact: $p" }
+            $i = Get-Item $p
+            "{0,-55} {1,10:N0} bytes" -f $i.FullName, $i.Length
+          }
+          Get-FileHash $exe -Algorithm SHA256 | Format-List
+          Get-FileHash $zip -Algorithm SHA256 | Format-List
+          # Payload sanity: the EXE must embed a non-trivial payload zip + AskPass helper.
+          if ((Get-Item $exe).Length -lt 100000) { throw "RPA-V1.exe looks too small — embedded payload probably missing" }
+
+      - name: Upload payload folder (RPA-V1.exe + Sample + OfflineInbox)
+        uses: actions/upload-artifact@v4
+        with:
+          name: RPA-V1-Setup
+          path: RPA-V1-Setup/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload zip + CodingReplica
+        uses: actions/upload-artifact@v4
+        with:
+          name: RPA-V1-release-zip
+          path: |
+            RPA-V1-Setup.zip
+            RBA-CSharp/CodingReplica-Setup/CodingReplica.exe
+          if-no-files-found: error
+          retention-days: 30
