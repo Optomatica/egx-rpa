@@ -15,7 +15,8 @@ namespace RbaCore
         {
             "D0460CA0DC00", // trdr1095cod1
             "EC63D7C74052", // current Wi-Fi (Intel AX201)
-            "04421A87BA6B"  // current Ethernet (Realtek)
+            "04421A87BA6B", // current Ethernet (Realtek)
+            "FC4CEA27F54E"  // Azimut RPA machine
         };
 
         public static bool IsThisMachineAllowed()
