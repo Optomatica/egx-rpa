@@ -127,7 +127,7 @@ namespace RbaUi
             sftpTitle.SetBounds(0, sy, 400, 22);
             sftpInner.Controls.Add(sftpTitle);
             sy += 24;
-            Label sftpHint = MkHint("Inbox = مجلد kyc_export.csv + docs | Offline = ملفات محلية | Host=local أيضاً Offline");
+            Label sftpHint = MkHint("Inbox = مجلد customer_kyc.csv + docs | Offline = ملفات محلية | Host=local أيضاً Offline");
             sftpHint.SetBounds(0, sy, 700, 18);
             sftpInner.Controls.Add(sftpHint);
             sy += 22;

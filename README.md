@@ -22,7 +22,7 @@ RPA V1 does the typing, document attach, pull-codes shortcuts, and confirm keys.
 
 ```mermaid
 flowchart TD
-  inbox[KYC inbox<br/>kyc_export.csv + docs/NID]
+  inbox[KYC inbox<br/>customer_kyc.csv + docs/NID]
   sync[Sync to local cache]
   classify[Classify each client]
   newNode[جديد — fill form + docs + save]
@@ -156,7 +156,7 @@ Remote/local inbox expected shape:
 
 ```
 inbox/
-  kyc_export.csv
+  customer_kyc.csv
   docs/
     {14-digit NID}/
       01.jpg
@@ -276,7 +276,7 @@ Important core types:
 
 ## Safety and hygiene
 
-- Do not commit live `kyc_export.csv` with real national IDs.  
+- Do not commit live `customer_kyc.csv` with real national IDs.  
 - Do not commit admin lock secrets or real SFTP passwords in docs.  
 - Operator path must not rewrite the sheet to `Sample\Test-Save-Client.csv`.  
 - Detailed action log is for diagnosis; turn it down when stable.  

@@ -86,7 +86,7 @@ namespace RbaCore
         public string ScansRoot = "";
         public string ExportFolder = "";
         public int DocImageMaxWidth = 1100;
-        // Local SFTP lab root (inbox\kyc_export.csv + inbox\docs\{NID}\).
+        // Local SFTP lab root (inbox\customer_kyc.csv + inbox\docs\{NID}\).
         public string SftpLocalRoot = @"C:\RPA-SFTP";
         // Production SFTP defaults (override in UI / bot-config when needed).
         public const string DefaultSftpHost = "10.10.95.250";

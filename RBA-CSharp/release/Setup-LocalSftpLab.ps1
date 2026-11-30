@@ -1,7 +1,7 @@
 # Seed C:\RPA-SFTP\inbox with 5 KYC clients (fill missing columns). Console shows counts only.
 # File saved as UTF-8 BOM so PowerShell parses reliably (ASCII address fillers).
 param(
-    [string]$KycSource = "$env:USERPROFILE\Downloads\kyc_export.csv",
+    [string]$KycSource = "$env:USERPROFILE\Downloads\customer_kyc.csv",
     [string]$SftpRoot = "C:\RPA-SFTP",
     [int]$MaxClients = 5
 )
@@ -54,7 +54,7 @@ foreach ($r in $rows) {
     [IO.File]::WriteAllBytes((Join-Path $dir "02.jpg"), $bytes)
   }
 }
-$out = Join-Path $inbox "kyc_export.csv"
+$out = Join-Path $inbox "customer_kyc.csv"
 $rows | Export-Csv -LiteralPath $out -NoTypeInformation -Encoding UTF8
 Write-Host ("Seeded {0} clients -> {1}" -f $rows.Count, $out)
 

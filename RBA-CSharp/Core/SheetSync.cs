@@ -82,7 +82,7 @@ namespace RbaCore
             throw new Exception("no client sheet found at " + xlsx + " (or " + csv + ")");
         }
 
-        // The KYC export (customer_kyc.csv / kyc_export.csv) carries the whole history,
+        // The KYC export (customer_kyc.csv / customer_kyc.csv) carries the whole history,
         // so rows coded in an earlier run come back with الكود الموحد / NIN already set.
         // Those must never be filled into Coding a second time.
         public static bool HasAssignedNIN(OrderedDictionary row)

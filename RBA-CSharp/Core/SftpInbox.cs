@@ -34,7 +34,7 @@ namespace RbaCore
     {
         public const string DefaultLocalRoot = @"C:\RPA-SFTP";
         public const string InboxRelative = "inbox";
-        public const string SheetFileName = "kyc_export.csv";
+        public const string SheetFileName = "customer_kyc.csv";
         public const string DocsRelative = "docs";
         // Inbox sheet actually used on the last offline/SFTP sync (push writes here).
         public static string LastInboxSheet = "";
@@ -358,7 +358,7 @@ namespace RbaCore
                     else if (!File.Exists(remoteSheet))
                     {
                         result.Note = "offline sheet missing: " + remoteSheet +
-                                      " — ضع kyc_export.csv داخل المجلد المحلي/inbox أو فعّل SFTP";
+                                      " — ضع customer_kyc.csv داخل المجلد المحلي/inbox أو فعّل SFTP";
                         log(result.Note, "ERROR");
                         return result;
                     }
@@ -412,7 +412,7 @@ namespace RbaCore
             if (string.IsNullOrEmpty(inboxSheet))
             {
                 result.Note = "offline sheet missing under " + localRoot +
-                    " — ضع kyc_export.csv في المجلد المحلي أو inbox";
+                    " — ضع customer_kyc.csv في المجلد المحلي أو inbox";
                 log(result.Note, "ERROR");
                 return result;
             }
@@ -681,7 +681,7 @@ namespace RbaCore
                 string inboxLabel = string.IsNullOrEmpty(remoteInbox) ? "(home)" : remoteInbox;
                 log("SFTP probe → " + user + "@" + host + ":" + port + " inbox=" + inboxLabel +
                     (cfg != null && cfg.SftpOfflineMode ? " (Offline checkbox ignored for probe)" : ""), "INFO");
-                log("inbox = remote folder that holds kyc_export.csv + docs\\{NID}\\ — default 'inbox', or '.' for home", "INFO");
+                log("inbox = remote folder that holds customer_kyc.csv + docs\\{NID}\\ — default 'inbox', or '.' for home", "INFO");
                 int exitCode;
                 if (!RunSftpBatch(sftpExe, port, batch, user, host,
                     cfg != null ? cfg.SftpPassword : "", 60000, out listing, out exitCode, out note))
