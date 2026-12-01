@@ -1003,7 +1003,7 @@ namespace RbaUi
                 {
                     Invoke(new Action(delegate
                     {
-                        using (ClassifyForm cf = new ClassifyForm(sheetPath, rows, Log))
+                        using (ClassifyForm cf = new ClassifyForm(sheetPath, rows, Log, _cfg))
                         {
                             cf.ShowDialog(this);
                             finished = cf.Completed || cf.ClassifiedCount > 0;
@@ -1012,7 +1012,7 @@ namespace RbaUi
                 }
                 else
                 {
-                    using (ClassifyForm cf = new ClassifyForm(sheetPath, rows, Log))
+                    using (ClassifyForm cf = new ClassifyForm(sheetPath, rows, Log, _cfg))
                     {
                         cf.ShowDialog(this);
                         finished = cf.Completed || cf.ClassifiedCount > 0;

@@ -15,6 +15,7 @@ namespace RbaUi
         private readonly string _sheetPath;
         private readonly List<OrderedDictionary> _rows;
         private readonly Action<string, string> _log;
+        private readonly BotConfig _cfg;
         private int _index;
         private Label _lblProgress;
         private Label _lblName;
@@ -34,10 +35,17 @@ namespace RbaUi
         public bool Completed { get { return _finished; } }
 
         public ClassifyForm(string sheetPath, List<OrderedDictionary> rows, Action<string, string> log)
+            : this(sheetPath, rows, log, null)
+        {
+        }
+
+        public ClassifyForm(
+            string sheetPath, List<OrderedDictionary> rows, Action<string, string> log, BotConfig cfg)
         {
             _sheetPath = sheetPath;
             _rows = rows ?? new List<OrderedDictionary>();
             _log = log ?? (delegate(string m, string l) { });
+            _cfg = cfg;
             _index = 0;
 
             Text = "استعلام — جديد / سحب / رفض";
@@ -54,10 +62,10 @@ namespace RbaUi
             _lblProgress = MakeLabel(16, 12, 648, 24, "Segoe UI Semibold", 11f);
             _lblName = MakeLabel(16, 44, 500, 32, "Segoe UI Semibold", 15f);
             _lblNid = MakeLabel(16, 82, 500, 24, "Segoe UI", 10.5f);
-            Button btnCopyName = CopyButton("نسخ الاسم", 528, 42);
-            btnCopyName.Click += delegate { CopyText(_copyName, "الاسم"); };
-            Button btnCopyNid = CopyButton("نسخ الرقم", 528, 80);
-            btnCopyNid.Click += delegate { CopyText(_copyNid, "الرقم القومي"); };
+            Button btnSearchName = SideButton("بحث بالاسم", 528, 42);
+            btnSearchName.Click += delegate { SearchInquiry(_copyName, "الاسم"); };
+            Button btnSearchNid = SideButton("بحث بالرقم", 528, 80);
+            btnSearchNid.Click += delegate { SearchInquiry(_copyNid, "الرقم القومي"); };
             _lblPhone = MakeLabel(16, 108, 588, 22, "Segoe UI", 10f);
             _lblAddress = MakeLabel(16, 132, 588, 40, "Segoe UI", 9.5f);
             _lblStatus = MakeLabel(16, 176, 588, 22, "Segoe UI", 10f);
@@ -230,7 +238,8 @@ namespace RbaUi
             }
         }
 
-        private Button CopyButton(string text, int x, int y)
+        // Small side button next to the name / national-id labels.
+        private Button SideButton(string text, int x, int y)
         {
             Button b = UiTheme.MakeButton(text, false);
             b.SetBounds(x, y, 136, 30);
@@ -238,27 +247,92 @@ namespace RbaUi
             return b;
         }
 
-        private void CopyText(string value, string label)
+        // The two buttons type the client's name / national id into «lookupSearchBox» in
+        // «الإستعلام للتعديل» and press «lookupSearchBtn». Reading the result is the
+        // operator's job; if the screen or its box is not on screen we say so in the log
+        // and let them open it by hand instead of hunting for a control that is not there.
+        private void SearchInquiry(string value, string label)
         {
-            if (string.IsNullOrWhiteSpace(value))
+            const string InfoNote =
+                "[INFO] classify-search ({0}): افتح «الاستعلام للتعديل» يدويًا ثم اضغط زر البحث مرة أخرى";
+            string term = value != null ? value.Trim() : "";
+            if (term.Length == 0)
             {
-                MessageBox.Show(this, "لا يوجد " + label + " للنسخ.", "نسخ",
+                MessageBox.Show(this, "لا يوجد " + label + " للبحث عنه.", "بحث",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+
+            if (_cfg == null)
+            {
+                MessageBox.Show(this,
+                    "لا توجد إعدادات لفتح «الاستعلام للتعديل». افتحه يدويًا ثم اضغط زر البحث مرة أخرى.",
+                    "بحث", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string reply = "تم البحث عن «" + term + "»";
+            Cursor previous = Cursor;
+            Cursor = Cursors.WaitCursor;
+            UseWaitCursor = true;
             try
             {
-                Clipboard.SetText(value);
-                if (_lblStatus != null)
+                IntPtr app = _cfg.App != null
+                    ? FieldDiscovery.GetTargetAppWindow(
+                        _cfg.App.WindowTitlePattern, _cfg.App.ExePath, false, 1)
+                    : IntPtr.Zero;
+
+                // Search whatever «الإستعلام للتعديل» is already open — the operator may
+                // have opened it manually and the menu path may not be reachable.
+                List<FieldSelector> selectors = LoadLookupSelectors();
+                IntPtr screen = app != IntPtr.Zero
+                    ? ClientLookup.FindOpenScreenForSearch(app, _cfg.App, selectors, _log)
+                    : IntPtr.Zero;
+
+                string note;
+                bool searched = screen != IntPtr.Zero &&
+                    ClientLookup.SearchOnScreen(screen, selectors, term, _log, out note);
+
+                if (searched)
                 {
-                    _lblStatus.Text = "تم نسخ " + label;
+                    _log("classify-search (" + label + "): " + reply +
+                        (string.IsNullOrEmpty(note) ? "" : " [" + note + "]"), "INFO");
+                }
+                else
+                {
+                    string hint = string.Format(InfoNote, label);
+                    reply = hint;
+                    _log(hint, "INFO");
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "تعذر النسخ: " + ex.Message, "نسخ",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                reply = string.Format(InfoNote, label) + "  —  " + ex.Message;
+                _log(string.Format(InfoNote, label) + "  —  " + ex.Message, "WARN");
             }
+            finally
+            {
+                Cursor = previous;
+                UseWaitCursor = false;
+            }
+
+            if (_lblStatus != null) { _lblStatus.Text = reply; }
+        }
+
+        // selectors.csv holds «lookupSearchBox» / «lookupSearchBtn» as mapped in Setup.
+        // A missing or unreadable file is not fatal — the search falls back to discovery.
+        private List<FieldSelector> LoadLookupSelectors()
+        {
+            try
+            {
+                if (_cfg != null && !string.IsNullOrEmpty(_cfg.SelectorsPath) &&
+                    System.IO.File.Exists(_cfg.SelectorsPath))
+                {
+                    return FieldDiscovery.ImportSelectors(_cfg.SelectorsPath);
+                }
+            }
+            catch { }
+            return new List<FieldSelector>();
         }
 
         private Button BigButton(string text, int x, int y, Color back)
