@@ -289,7 +289,9 @@ namespace RbaUi
                     ? ClientLookup.FindOpenScreenForSearch(app, _cfg.App, selectors, _log)
                     : IntPtr.Zero;
 
-                string note;
+                // Initialised because the short-circuit above can skip the
+                // call that would assign it via «out note» (CS0165).
+                string note = "";
                 bool searched = screen != IntPtr.Zero &&
                     ClientLookup.SearchOnScreen(screen, selectors, term, _log, out note);
 
