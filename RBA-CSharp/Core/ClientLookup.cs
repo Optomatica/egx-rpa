@@ -42,8 +42,6 @@ namespace RbaCore
 
         private const string DefaultTitle = "الإستعلام للتعديل";
         private const int GridSettleMs = 1600;
-        // Operator-driven search only needs the grid to repaint, not to be read.
-        private const int SearchSettleMs = 700;
         private const int MinGridWidth = 220;
         private const int MinGridHeight = 90;
 
@@ -209,90 +207,6 @@ namespace RbaCore
                 log("lookup: " + result.Note, "WARN");
                 return result;
             }
-        }
-
-        // Locate «الإستعلام للتعديل» for the classify screen's search buttons and put it
-        // back at the size its selectors were captured at, so position maps still hit.
-        public static IntPtr FindOpenScreenForSearch(
-            IntPtr appWindow, BotAppConfig app, List<FieldSelector> selectors,
-            Action<string, string> log)
-        {
-            IntPtr screen = FindOpenScreen(appWindow, app, selectors);
-            if (screen == IntPtr.Zero) { return IntPtr.Zero; }
-            try
-            {
-                if (WindowLayout.Active != null &&
-                    WindowLayout.Active.LookupScreen != null &&
-                    WindowLayout.Active.LookupScreen.IsValid)
-                {
-                    WindowLayout.Apply(screen, WindowLayout.Active.LookupScreen, log);
-                }
-            }
-            catch { }
-            return screen;
-        }
-
-        // Type a term into «lookupSearchBox» and press «lookupSearchBtn» for the operator.
-        // The result grid is read by the human, never OCR'd — so a miss here just means
-        // the screen or its controls are not on screen yet.
-        public static bool SearchOnScreen(
-            IntPtr screen, List<FieldSelector> selectors, string term,
-            Action<string, string> log, out string note)
-        {
-            note = "";
-            if (log == null) { log = delegate(string m, string l) { }; }
-            if (screen == IntPtr.Zero || !Win32Interop.IsWindow(screen))
-            {
-                note = "lookup screen not open";
-                return false;
-            }
-
-            string wanted = term != null ? term.Trim() : "";
-            if (wanted.Length == 0)
-            {
-                note = "empty search term";
-                return false;
-            }
-
-            FieldMap map = FieldDiscovery.GetFieldMap(screen, false);
-            IntPtr box = ResolveOne(map, selectors, SearchBoxKey, "TextBox", log);
-            if (box == IntPtr.Zero) { box = AutoFindSearchBox(map); }
-            if (box == IntPtr.Zero)
-            {
-                note = "search box not found";
-                log("lookup: search box not found — map «" + SearchBoxKey + "» in Setup", "WARN");
-                return false;
-            }
-
-            if (!TypeSearchTerm(box, wanted, log))
-            {
-                note = "search box rejected the term";
-                return false;
-            }
-
-            IntPtr button = ResolveOne(map, selectors, SearchButtonKey, "Button", log);
-            if (button == IntPtr.Zero) { button = AutoFindSearchButton(map); }
-
-            bool clicked = false;
-            if (button != IntPtr.Zero)
-            {
-                try { Win32Driver.ClickPhysical(button, 200); clicked = true; }
-                catch (Exception ex) { log("lookup: search button click failed — " + ex.Message, "WARN"); }
-            }
-
-            if (clicked)
-            {
-                log("classify-search: typed «" + wanted + "» + search button", "OK");
-            }
-            else
-            {
-                try { Win32Driver.SendShortcut(screen, "{ENTER}", 200); } catch { }
-                log("classify-search: typed «" + wanted + "» + Enter (no search button)", "OK");
-            }
-
-            Thread.Sleep(SearchSettleMs);
-            note = clicked ? "typed + search button" : "typed + Enter";
-            return true;
         }
 
         // Close a form and answer any prompt it raises (used for the entry form too).
