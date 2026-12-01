@@ -10,13 +10,10 @@ namespace RbaCore
 {
     public static class DeviceLock
     {
-        // Allowed operator PCs (normalized hex, no separators).
+        // Azimut build: bind to Azimut_C1 / TRDR8001COD1 only.
         private static readonly string[] AllowedMacs = new string[]
         {
-            "D0460CA0DC00", // trdr1095cod1
-            "EC63D7C74052", // current Wi-Fi (Intel AX201)
-            "04421A87BA6B", // current Ethernet (Realtek)
-            "FC4CEA27F54E"  // Azimut RPA machine
+            "FC4CEA27F54E" // Azimut_C1 Ethernet (Realtek) FC-4C-EA-27-F5-4E
         };
 
         public static bool IsThisMachineAllowed()
