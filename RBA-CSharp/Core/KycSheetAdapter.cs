@@ -42,7 +42,6 @@ namespace RbaCore
             List<OrderedDictionary> outRows = new List<OrderedDictionary>();
             HashSet<string> usedRowIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int keptAsIs = 0;
-            List<string> keptSamples = new List<string>();
             for (int i = 0; i < sheet.Rows.Count; i++)
             {
                 OrderedDictionary raw = sheet.Rows[i];
@@ -58,15 +57,6 @@ namespace RbaCore
                     SetRawRowId(raw, rowId);
                     outRows.Add(raw);
                     keptAsIs++;
-                    // Show a few of them: the usual cause is a national-id cell the export
-                    // left empty or wrote in a column this adapter does not read.
-                    if (keptSamples.Count < 3)
-                    {
-                        keptSamples.Add("RowId=" + rowId +
-                            " «" + First(raw, "Name", "Client Name", "الاسم", "اسم العميل", "CLIENT_NAME") +
-                            "» id=«" + First(raw, "NationalId", "الرقم القومي", "الرقم القومى",
-                                "ID Number", "IdNumber", "ID_NUMBER") + "»");
-                    }
                     continue;
                 }
                 OrderedDictionary row = NormalizeRow(raw, outRows.Count + 1, scansRoot, defaultBroker);
@@ -79,13 +69,7 @@ namespace RbaCore
             {
                 log("sheet: " + keptAsIs + " row(s) kept as-is (no usable national id) — " +
                     "not filled, still pushed back with their RowId", "WARN");
-                for (int i = 0; i < keptSamples.Count; i++)
-                {
-                    log("sheet sample: " + keptSamples[i], "WARN");
-                }
             }
-            log("sheet: wrote " + outRows.Count + " row(s) from " + sheet.Rows.Count +
-                " downloaded row(s)", outRows.Count == sheet.Rows.Count ? "OK" : "WARN");
             string outPath = path;
             // Always persist as CSV working sheet next to cache (stable for write-back).
             if (!string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase))

@@ -70,12 +70,10 @@ namespace RbaCore
 
             SheetImportResult sheet = SheetSync.ImportClientSheet(sheetPath);
             int alreadyCoded = 0;
-            int withoutNid = 0;
             List<OrderedDictionary> rows = SheetSync.FilterUnprocessed(
-                ClientsWithNationalId(sheet.Rows, out withoutNid), out alreadyCoded);
+                ClientsWithNationalId(sheet.Rows), out alreadyCoded);
             result.AlreadyCodedCount = alreadyCoded;
             LogAlreadyCoded(alreadyCoded, log);
-            LogWithoutNationalId(sheet.Rows.Count, withoutNid, log);
             result.Total = rows.Count;
             CountDecisions(rows, result);
 
@@ -99,10 +97,9 @@ namespace RbaCore
                 }
                 sheet = SheetSync.ImportClientSheet(sheetPath);
                 rows = SheetSync.FilterUnprocessed(
-                    ClientsWithNationalId(sheet.Rows, out withoutNid), out alreadyCoded);
+                    ClientsWithNationalId(sheet.Rows), out alreadyCoded);
                 result.AlreadyCodedCount = alreadyCoded;
                 LogAlreadyCoded(alreadyCoded, log);
-                LogWithoutNationalId(sheet.Rows.Count, withoutNid, log);
                 CountDecisions(rows, result);
                 SftpInbox.PushSheetToInbox(cfg, sheetPath, log);
                 if (!done && result.PendingCount > 0)
@@ -376,33 +373,14 @@ namespace RbaCore
 
         private static List<OrderedDictionary> ClientsWithNationalId(List<OrderedDictionary> rows)
         {
-            int ignored = 0;
-            return ClientsWithNationalId(rows, out ignored);
-        }
-
-        private static List<OrderedDictionary> ClientsWithNationalId(
-            List<OrderedDictionary> rows, out int withoutNid)
-        {
-            withoutNid = 0;
             List<OrderedDictionary> keep = new List<OrderedDictionary>();
             if (rows == null) { return keep; }
             for (int i = 0; i < rows.Count; i++)
             {
                 string nid = KycSheetAdapter.DigitsOnly(CsvUtil.Get(rows[i], "NationalId", "الرقم القومي"));
                 if (nid.Length >= 10) { keep.Add(rows[i]); }
-                else { withoutNid++; }
             }
             return keep;
-        }
-
-        // Rows the RPA cannot fill because the national id cell is empty or not ≥10 digits.
-        // They stay in the sheet (and keep their RowId) — say how many, or the totals look
-        // like the export lost them.
-        private static void LogWithoutNationalId(int sheetRows, int withoutNid, Action<string, string> log)
-        {
-            if (withoutNid <= 0) { return; }
-            log("sheet: " + withoutNid + " of " + sheetRows + " row(s) skipped — no usable " +
-                "national id (kept in the sheet, not filled)", "WARN");
         }
 
         private static void CountDecisions(List<OrderedDictionary> rows, OperatorFlowResult result)
