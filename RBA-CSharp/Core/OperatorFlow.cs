@@ -311,6 +311,18 @@ namespace RbaCore
             cfg.SheetPath = sheetPath;
             result.SheetPath = sheetPath;
             log("تكويد: using existing sheet (no sync) " + sheetPath, "INFO");
+            // تكويد never re-syncs, so anything the export added to the remote sheet after
+            // the last استعلام is invisible here. Say how old the sheet is, loudly.
+            try
+            {
+                DateTime stamped = File.GetLastWriteTime(sheetPath);
+                TimeSpan age = DateTime.Now - stamped;
+                log("تكويد: sheet last written " + stamped.ToString("yyyy-MM-dd HH:mm:ss") +
+                    " (" + (int)age.TotalMinutes + " min ago) — no SFTP sync in this session; " +
+                    "records added on the server since then are not in this run",
+                    age.TotalHours >= 12 ? "WARN" : "INFO");
+            }
+            catch { }
             log("تكويد: docs=" + (cfg.ScansRoot ?? SftpInbox.LastDocsRoot), "INFO");
             return true;
         }
