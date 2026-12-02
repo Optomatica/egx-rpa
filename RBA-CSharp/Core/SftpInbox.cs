@@ -522,11 +522,8 @@ namespace RbaCore
         {
             if (log == null) { log = delegate(string m, string l) { }; }
             if (string.IsNullOrWhiteSpace(workingSheet) || !File.Exists(workingSheet)) { return; }
-            if (string.Equals(LastSyncMode, "cache-fallback", StringComparison.OrdinalIgnoreCase))
-            {
-                log("SFTP push: sheet came from a STALE cache (sync mode=cache-fallback) — " +
-                    "the remote sheet is about to be overwritten with it; new records will be lost", "WARN");
-            }
+            bool staleCache = string.Equals(
+                LastSyncMode, "cache-fallback", StringComparison.OrdinalIgnoreCase);
             try
             {
                 // The pushed sheet is what the KYC consumer reads back — it must keep the
@@ -559,6 +556,13 @@ namespace RbaCore
 
             if (UsesRemoteCli(cfg))
             {
+                if (staleCache)
+                {
+                    log("SFTP push: sheet came from a STALE cache (sync mode=cache-fallback) — " +
+                        "REMOTE PUSH SKIPPED so the server copy is not overwritten with old rows; " +
+                        "fix the sync (see the «was not downloaded» / «SFTP sheet get» lines)", "WARN");
+                    return;
+                }
                 string note;
                 if (!TrySftpCliUpload(cfg, workingSheet, log, out note))
                 {
@@ -807,6 +811,17 @@ namespace RbaCore
                     return false;
                 }
                 try { if (File.Exists(parked)) { File.Delete(parked); } } catch { }
+                // Same line the working builds print: proves the get actually landed.
+                try
+                {
+                    FileInfo got = new FileInfo(cacheSheet);
+                    log("SFTP sheet downloaded → " + cacheSheet + " (" + got.Length + " bytes)", "OK");
+                }
+                catch { }
+                // Always record what sftp said about the sheet — a `get` that fails for any
+                // reason (missing/renamed file, file locked by the export, read permission)
+                // used to leave no trace at all in the log.
+                log("SFTP sheet get: " + SanitizeSftpLog(listing, 400), "INFO");
 
                 // Production inbox is kyc-imports/{NID}/image — not inbox/docs/{NID}.
                 // A failed `get -r docs` used to abort the same batch and skip images.
