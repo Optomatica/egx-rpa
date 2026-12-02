@@ -12,6 +12,10 @@ namespace RbaCore
 {
     public static class KycSheetAdapter
     {
+        // First column of every working sheet. Downstream consumers of customer_kyc.csv
+        // key their records on it and skip rows that carry no value.
+        public const string RowIdColumn = "RowId";
+
         public static readonly string[] WorkingColumns = new string[]
         {
             "RowId", "BrokerCode", "Name", "NationalId", "DateOfBirth", "Address",
@@ -26,21 +30,45 @@ namespace RbaCore
         };
 
         // Normalize in-place: keep original path, rewrite as working Coding CSV.
-        public static string NormalizeToWorkingSheet(string path, string scansRoot, string defaultBroker)
+        public static string NormalizeToWorkingSheet(
+            string path, string scansRoot, string defaultBroker, Action<string, string> log)
         {
+            if (log == null) { log = delegate(string m, string l) { }; }
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             {
                 throw new Exception("KYC sheet not found: " + path);
             }
             SheetImportResult sheet = SheetSync.ImportClientSheet(path);
             List<OrderedDictionary> outRows = new List<OrderedDictionary>();
+            HashSet<string> usedRowIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int keptAsIs = 0;
             for (int i = 0; i < sheet.Rows.Count; i++)
             {
                 OrderedDictionary raw = sheet.Rows[i];
                 string rawNid = DigitsOnly(First(raw,
                     "NationalId", "الرقم القومي", "الرقم القومى", "ID Number", "IdNumber", "ID_NUMBER"));
-                if (rawNid.Length < 10) { continue; }
-                outRows.Add(NormalizeRow(raw, outRows.Count + 1, scansRoot, defaultBroker));
+                string rowId = PickRowId(
+                    First(raw, RowIdColumn, "Row ID", "rowid"), usedRowIds, outRows.Count + 1);
+                if (rawNid.Length < 10)
+                {
+                    // No usable national id: keep the record in the sheet untouched instead
+                    // of deleting it from the file that goes back to the KYC consumer. It is
+                    // never filled (OperatorFlow skips rows without a national id).
+                    SetRawRowId(raw, rowId);
+                    outRows.Add(raw);
+                    keptAsIs++;
+                    continue;
+                }
+                OrderedDictionary row = NormalizeRow(raw, outRows.Count + 1, scansRoot, defaultBroker);
+                // The KYC export carries its own RowId key — never re-key a row the export
+                // already numbered, or its consumer sees it as a new/unprocessed record.
+                row[RowIdColumn] = rowId;
+                outRows.Add(row);
+            }
+            if (keptAsIs > 0)
+            {
+                log("sheet: " + keptAsIs + " row(s) kept as-is (no usable national id) — " +
+                    "not filled, still pushed back with their RowId", "WARN");
             }
             string outPath = path;
             // Always persist as CSV working sheet next to cache (stable for write-back).
@@ -211,6 +239,80 @@ namespace RbaCore
             Set(row, "آخر تحديث", First(raw, "آخر تحديث", "LastUpdated"));
             Set(row, "LastUpdated", First(raw, "LastUpdated", "آخر تحديث"));
             return row;
+        }
+
+        // Guarantee that a sheet about to be pushed to the inbox/SFTP carries RowId as its
+        // first column, with a value on every row. Existing RowId values are kept (they are
+        // the export's keys); only missing/duplicate ones get the next free number.
+        // Idempotent: returns true only when the file actually had to be rewritten.
+        public static bool EnsureRowIdColumn(string csvPath)
+        {
+            if (string.IsNullOrWhiteSpace(csvPath) || !File.Exists(csvPath)) { return false; }
+            if (!string.Equals(Path.GetExtension(csvPath), ".csv", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            List<string> header = new List<string>();
+            try
+            {
+                string[] lines = File.ReadAllLines(csvPath, Encoding.UTF8);
+                if (lines.Length == 0) { return false; }
+                string[] heads = CsvUtil.ParseLine(lines[0]);
+                for (int i = 0; i < heads.Length; i++)
+                {
+                    string h = (heads[i] ?? "").Trim().TrimStart('\ufeff');
+                    if (h.Length > 0 && !header.Contains(h)) { header.Add(h); }
+                }
+            }
+            catch { return false; }
+            if (header.Count == 0) { return false; }
+
+            List<string> ordered = new List<string>();
+            ordered.Add(RowIdColumn);
+            for (int i = 0; i < header.Count; i++)
+            {
+                if (string.Equals(header[i], RowIdColumn, StringComparison.OrdinalIgnoreCase)) { continue; }
+                ordered.Add(header[i]);
+            }
+
+            List<OrderedDictionary> rows = CsvUtil.ReadCsv(csvPath);
+            bool changed = !string.Equals(header[0], RowIdColumn, StringComparison.OrdinalIgnoreCase);
+            HashSet<string> used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                OrderedDictionary row = rows[i];
+                string current = CsvUtil.Get(row, RowIdColumn, "");
+                string picked = PickRowId(current, used, i + 1);
+                if (!string.Equals(current, picked, StringComparison.Ordinal)) { changed = true; }
+                if (row.Contains(RowIdColumn)) { row[RowIdColumn] = picked; }
+                else { row.Add(RowIdColumn, picked); }
+            }
+
+            if (!changed) { return false; }
+            CsvUtil.WriteCsv(csvPath, ordered.ToArray(), rows);
+            return true;
+        }
+
+        // Keep a usable existing RowId; otherwise take the first free row number at or
+        // after this row's position. Registers the chosen value in «used».
+        private static string PickRowId(string existing, HashSet<string> used, int position)
+        {
+            string candidate = existing != null ? existing.Trim() : "";
+            if (candidate.Length > 0 && used.Add(candidate)) { return candidate; }
+            int n = position > 0 ? position : 1;
+            while (!used.Add(n.ToString(CultureInfo.InvariantCulture)))
+            {
+                n++;
+            }
+            return n.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static void SetRawRowId(OrderedDictionary row, string rowId)
+        {
+            if (row == null) { return; }
+            if (row.Contains(RowIdColumn)) { row[RowIdColumn] = rowId; }
+            else { row.Add(RowIdColumn, rowId); }
         }
 
         private static void EnsureKeys(OrderedDictionary row)

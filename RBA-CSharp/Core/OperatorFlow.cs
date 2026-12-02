@@ -280,7 +280,7 @@ namespace RbaCore
                 result.Note = sync.Note;
                 return false;
             }
-            sheetPath = KycSheetAdapter.NormalizeToWorkingSheet(sync.SheetPath, cfg.ScansRoot, "1095");
+            sheetPath = KycSheetAdapter.NormalizeToWorkingSheet(sync.SheetPath, cfg.ScansRoot, "1095", log);
             cfg.SheetPath = sheetPath;
             result.SheetPath = sheetPath;
             SftpInbox.LastWorkingSheet = sheetPath;

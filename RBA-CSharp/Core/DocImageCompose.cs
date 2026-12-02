@@ -1,5 +1,6 @@
 // =============================================================================
 //  DocImageCompose.cs - after SFTP pull: PNG→JPG, resize, white canvas.
+//  Images that already satisfy the Coding gates are copied untouched (see IsCompliantJpeg).
 // =============================================================================
 using System;
 using System.Collections.Generic;
@@ -83,13 +84,19 @@ namespace RbaCore
         private static bool ComposeOne(string path, BotConfig cfg)
         {
             int maxW = cfg != null && cfg.DocImageMaxWidth > 200 ? cfg.DocImageMaxWidth : DefaultMaxWidth;
+
+            // Already a Coding-compliant JPG (≤500 KB, DPI 100–300, width within the
+            // configured cap): keep the pulled bytes exactly as they are. Re-encoding a
+            // good image only throws quality away — and the operator sees the same file
+            // Coding will receive.
+            if (IsCompliantJpeg(path, maxW)) { return true; }
+
             string dest = Path.Combine(
                 Path.GetDirectoryName(path),
                 Path.GetFileNameWithoutExtension(path) + ".jpg");
 
             using (Image raw = LoadUnlocked(path))
-            using (Bitmap sized = FitWidth(raw, maxW))
-            using (Bitmap photo = ToBlackAndWhite(sized))
+            using (Bitmap photo = FitWidth(raw, maxW))
             {
                 int marginX = Math.Max(32, photo.Width / 14);
                 int marginTop = Math.Max(32, photo.Height / 16);
@@ -117,6 +124,34 @@ namespace RbaCore
                 try { File.Delete(path); } catch { }
             }
             return File.Exists(dest);
+        }
+
+        // True when the file already satisfies every gate Coding applies, so the pull
+        // can copy it untouched (no resize, no re-encode, no colour change).
+        private static bool IsCompliantJpeg(string path, int maxW)
+        {
+            string ext = Path.GetExtension(path);
+            if (!string.Equals(ext, ".jpg", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(ext, ".jpeg", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            try
+            {
+                FileInfo fi = new FileInfo(path);
+                if (fi.Length > DocImageRules.MaxBytes) { return false; }
+                using (Image img = LoadUnlocked(path))
+                {
+                    if (img.Width <= 0) { return false; }
+                    if (maxW > 0 && img.Width > maxW) { return false; }
+                    float h = img.HorizontalResolution;
+                    float v = img.VerticalResolution;
+                    if (h < DocImageRules.MinDpi || h > DocImageRules.MaxDpi) { return false; }
+                    if (v < DocImageRules.MinDpi || v > DocImageRules.MaxDpi) { return false; }
+                }
+                return true;
+            }
+            catch { return false; }
         }
 
         private static Image LoadUnlocked(string path)
@@ -148,47 +183,25 @@ namespace RbaCore
             return b;
         }
 
-        // Identity photo is converted to grayscale before the white canvas.
-        private static Bitmap ToBlackAndWhite(Bitmap src)
-        {
-            Bitmap dest = new Bitmap(src.Width, src.Height, PixelFormat.Format24bppRgb);
-            dest.SetResolution(src.HorizontalResolution, src.VerticalResolution);
-            using (Graphics g = Graphics.FromImage(dest))
-            using (ImageAttributes attr = new ImageAttributes())
-            {
-                ColorMatrix m = new ColorMatrix(new float[][]
-                {
-                    new float[] { 0.299f, 0.299f, 0.299f, 0, 0 },
-                    new float[] { 0.587f, 0.587f, 0.587f, 0, 0 },
-                    new float[] { 0.114f, 0.114f, 0.114f, 0, 0 },
-                    new float[] { 0, 0, 0, 1, 0 },
-                    new float[] { 0, 0, 0, 0, 1 }
-                });
-                attr.SetColorMatrix(m);
-                g.DrawImage(src, new Rectangle(0, 0, src.Width, src.Height),
-                    0, 0, src.Width, src.Height, GraphicsUnit.Pixel, attr);
-            }
-            return dest;
-        }
-
         private static void SaveJpegUnderLimit(Bitmap canvas, string dest)
         {
             ImageCodecInfo codec = JpegCodec();
-            long quality = 82;
+            // Start high and step down: only a genuinely oversized scan should be
+            // softened, never one that already fits under the 500 KB gate.
+            long[] ladder = new long[] { 95, 90, 85, 80, 70, 60, 50 };
             string tmp = dest + ".part";
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < ladder.Length; i++)
             {
                 using (EncoderParameters ep = new EncoderParameters(1))
                 {
-                    ep.Param[0] = new EncoderParameter(Encoder.Quality, quality);
+                    ep.Param[0] = new EncoderParameter(Encoder.Quality, ladder[i]);
                     canvas.Save(tmp, codec, ep);
                 }
                 FileInfo fi = new FileInfo(tmp);
-                if (fi.Length <= DocImageRules.MaxBytes || quality <= 55)
+                if (fi.Length <= DocImageRules.MaxBytes || i == ladder.Length - 1)
                 {
                     break;
                 }
-                quality -= 8;
             }
             if (File.Exists(dest)) { File.Delete(dest); }
             File.Move(tmp, dest);

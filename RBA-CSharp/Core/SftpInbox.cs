@@ -40,6 +40,10 @@ namespace RbaCore
         public static string LastInboxSheet = "";
         public static string LastDocsRoot = "";
         public static string LastWorkingSheet = "";
+        // Mode of the last Sync: "sftp-cli", "local-mirror", "offline" or "cache-fallback".
+        // cache-fallback means the sheet is yesterday's copy, so pushing it back overwrites
+        // whatever the export added since.
+        public static string LastSyncMode = "";
 
         public static string ResolveLocalRoot(BotConfig cfg)
         {
@@ -377,6 +381,7 @@ namespace RbaCore
             }
 
             result.SheetPath = cacheSheet;
+            LastSyncMode = result.Mode ?? "";
             string pulledDocs = string.Equals(result.Mode, "sftp-cli", StringComparison.OrdinalIgnoreCase)
                 ? PreferRemoteCacheDocs(cacheDocs, cfg, RemoteDocsPath(localRoot))
                 : PreferConfiguredDocs(cfg, cacheDocs, RemoteDocsPath(localRoot));
@@ -442,6 +447,7 @@ namespace RbaCore
 
             LastInboxSheet = inboxSheet;
             result.SheetPath = cacheSheet;
+            LastSyncMode = result.Mode ?? "";
             string pulled = !string.IsNullOrEmpty(inboxDocs) ? inboxDocs : cacheDocs;
             result.DocsRoot = PublishDocsToConfigured(cfg, pulled, cacheDocs, log);
             DocImageCompose.PrepareTree(result.DocsRoot, cfg, log);
@@ -516,6 +522,25 @@ namespace RbaCore
         {
             if (log == null) { log = delegate(string m, string l) { }; }
             if (string.IsNullOrWhiteSpace(workingSheet) || !File.Exists(workingSheet)) { return; }
+            if (string.Equals(LastSyncMode, "cache-fallback", StringComparison.OrdinalIgnoreCase))
+            {
+                log("SFTP push: sheet came from a STALE cache (sync mode=cache-fallback) — " +
+                    "the remote sheet is about to be overwritten with it; new records will be lost", "WARN");
+            }
+            try
+            {
+                // The pushed sheet is what the KYC consumer reads back — it must keep the
+                // RowId first column even when this path (classify write-back, XML merge,
+                // تكويد-only re-push) never re-ran the normalise step.
+                if (KycSheetAdapter.EnsureRowIdColumn(workingSheet))
+                {
+                    log("sheet RowId column ensured → " + workingSheet, "INFO");
+                }
+            }
+            catch (Exception ex)
+            {
+                log("sheet RowId ensure failed: " + ex.Message, "WARN");
+            }
             try
             {
                 int rows = CountDataRows(workingSheet);
@@ -743,19 +768,45 @@ namespace RbaCore
 
             try
             {
+                // A failed `get` leaves yesterday's cache file in place, so `File.Exists`
+                // below used to report a successful download that never happened — the run
+                // then normalised and pushed the STALE sheet back over the remote one,
+                // destroying whatever new records the export had added. Park the old file
+                // so the download has to prove itself, and restore it if it does not.
+                string parked = cacheSheet + ".prev";
+                bool hadCache = false;
+                try
+                {
+                    if (File.Exists(cacheSheet))
+                    {
+                        if (File.Exists(parked)) { File.Delete(parked); }
+                        File.Move(cacheSheet, parked);
+                        hadCache = true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    log("SFTP: cannot park cached sheet — " + ex.Message, "WARN");
+                }
+
                 string listing;
                 int exitCode;
                 if (!RunSftpBatch(sftpExe, port, batch, user, host,
                     cfg != null ? cfg.SftpPassword : "", 120000, out listing, out exitCode, out note))
                 {
+                    RestoreParkedSheet(cacheSheet, parked, hadCache);
                     return false;
                 }
                 if (!File.Exists(cacheSheet))
                 {
-                    note = "sftp exit=" + exitCode + " sheet missing " + SanitizeSftpLog(listing);
+                    RestoreParkedSheet(cacheSheet, parked, hadCache);
+                    note = "remote «" + SheetFileName + "» was not downloaded (sftp exit=" +
+                        exitCode + ") — check the inbox folder name and the remote file name; " +
+                        SanitizeSftpLog(listing);
                     log(note, "WARN");
                     return false;
                 }
+                try { if (File.Exists(parked)) { File.Delete(parked); } } catch { }
 
                 // Production inbox is kyc-imports/{NID}/image — not inbox/docs/{NID}.
                 // A failed `get -r docs` used to abort the same batch and skip images.
@@ -779,6 +830,25 @@ namespace RbaCore
             {
                 try { File.Delete(batch); } catch { }
             }
+        }
+
+        // Put the previous sheet back when the download did not deliver a new one, so the
+        // cache-fallback path can still work — but the caller now knows it is stale.
+        private static void RestoreParkedSheet(string cacheSheet, string parked, bool hadCache)
+        {
+            if (!hadCache) { return; }
+            try
+            {
+                if (!File.Exists(cacheSheet) && File.Exists(parked))
+                {
+                    File.Move(parked, cacheSheet);
+                }
+                else if (File.Exists(parked))
+                {
+                    File.Delete(parked);
+                }
+            }
+            catch { }
         }
 
         // Second session so a missing remote «docs» folder cannot abort the sheet get.
