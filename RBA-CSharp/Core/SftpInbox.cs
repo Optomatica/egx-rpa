@@ -875,23 +875,40 @@ namespace RbaCore
             try { Directory.CreateDirectory(cacheDocs); } catch { }
 
             FlattenImportedDocs(cacheDocs, log);
-            List<string> nids = ReadSheetNationalIds(cacheSheet, 500);
+            const int MaxSheetNids = 2000;
+            List<string> nids = ReadSheetNationalIds(cacheSheet, MaxSheetNids);
+            // `pending` only reports how many clients have an empty DESTINATION folder.
+            // It must never gate the pull: a copy sitting in a fallback root
+            // (…\docs\{NID}, …\kyc-imports\{NID}) used to make every client look
+            // "already synced", so the destination was never filled and refreshed.
             List<string> pending = new List<string>();
             for (int i = 0; i < nids.Count; i++)
             {
-                if (!ClientHasImages(cacheDocs, nids[i])) { pending.Add(nids[i]); }
+                if (!ClientHasImagesExact(cacheDocs, nids[i])) { pending.Add(nids[i]); }
             }
             log("SFTP docs: destination=" + cacheDocs + " sheetNids=" + nids.Count +
-                " pending=" + pending.Count + " withFiles=" + CountNidsWithImages(cacheDocs, nids), "INFO");
-            if (pending.Count == 0) { return; }
+                " emptyDest=" + pending.Count + " withFiles=" + CountNidsWithImages(cacheDocs, nids), "INFO");
+            if (nids.Count == 0)
+            {
+                log("SFTP docs: no national id could be read from «" + Path.GetFileName(cacheSheet) +
+                    "» — nothing to pull (check the ID column name in the sheet)", "WARN");
+                return;
+            }
+            if (nids.Count >= MaxSheetNids)
+            {
+                log("SFTP docs: sheet national ids capped at " + MaxSheetNids +
+                    " — later rows are NOT pulled this run", "WARN");
+            }
 
             // From kyc-imports, `ls {NID}` prints NID/file when images exist (empty dirs print nothing).
             // Then get NID/file NID/file — never get -r (Windows creates an empty folder).
+            // Inventory EVERY sheet NID (not just the empty ones): the server copy is the
+            // source of truth, so an existing local folder must still be re-fetched.
             string listBat = Path.Combine(Path.GetTempPath(), "rpa-sftp-ls-" + Guid.NewGuid().ToString("N") + ".bat");
             string getBat = Path.Combine(Path.GetTempPath(), "rpa-sftp-get-" + Guid.NewGuid().ToString("N") + ".bat");
             try
             {
-                File.WriteAllText(listBat, BuildRemoteLsBatch(remoteInbox, pending), Encoding.ASCII);
+                File.WriteAllText(listBat, BuildRemoteLsBatch(remoteInbox, nids), Encoding.ASCII);
                 string listing;
                 int exitCode;
                 string note;
@@ -904,7 +921,8 @@ namespace RbaCore
 
                 if (remoteFiles == 0)
                 {
-                    log("SFTP remote inventory — no images under kyc-imports/{NID} (folders may be empty)", "WARN");
+                    log("SFTP remote inventory — no images under «" + (string.IsNullOrEmpty(remoteInbox) ? "(home)" : remoteInbox) +
+                        "/{NID}» — check that the remote inbox folder really holds the {NID} folders", "WARN");
                     return;
                 }
 
@@ -989,6 +1007,7 @@ namespace RbaCore
                 if (line.StartsWith("sftp>", StringComparison.OrdinalIgnoreCase))
                 {
                     string cmd = line.Substring(5).Trim();
+                    if (cmd.StartsWith("-", StringComparison.Ordinal)) { cmd = cmd.Substring(1).Trim(); }
                     if (cmd.StartsWith("ls ", StringComparison.OrdinalIgnoreCase))
                     {
                         string arg = cmd.Substring(3).Trim().Replace("\\", "/");
@@ -1107,6 +1126,19 @@ namespace RbaCore
             return n;
         }
 
+        // Strict check: files directly in the destination root only. Used to decide what
+        // the operator actually sees, never to skip a download.
+        private static bool ClientHasImagesExact(string destRoot, string nid)
+        {
+            if (string.IsNullOrEmpty(nid) || string.IsNullOrEmpty(destRoot)) { return false; }
+            try
+            {
+                string under = Path.Combine(destRoot, nid);
+                return Directory.Exists(under) && CountFilesRecursive(under) > 0;
+            }
+            catch { return false; }
+        }
+
         private static bool ClientHasImages(string cacheDocs, string nid)
         {
             if (string.IsNullOrEmpty(nid)) { return false; }
@@ -1129,12 +1161,61 @@ namespace RbaCore
                    path.IndexOf("SftpCache", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        // «مجلد المستندات» is often pointed at the SFTP mirror ROOT (…\RPA-SFTP) instead
+        // of the folder that actually holds the {NID} trees (…\RPA-SFTP\docs). Everything
+        // downstream — the pull destination, the sheet's DocsCount, attach's primary
+        // lookup — keys on <docsRoot>\{NID}, so walk one level down when the configured
+        // folder itself has no client folders.
+        private static string DescendToIdFolders(string configured)
+        {
+            if (string.IsNullOrWhiteSpace(configured) || !Directory.Exists(configured))
+            {
+                return configured;
+            }
+            if (HasIdFolders(configured)) { return configured; }
+            string[] candidates = new string[] {
+                Path.Combine(configured, DocsRelative),
+                Path.Combine(configured, InboxRelative, DocsRelative),
+                Path.Combine(configured, "kyc-imports")
+            };
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                try
+                {
+                    if (Directory.Exists(candidates[i]) && HasIdFolders(candidates[i]))
+                    {
+                        return Path.GetFullPath(candidates[i]);
+                    }
+                }
+                catch { }
+            }
+            return configured;
+        }
+
+        private static bool HasIdFolders(string dir)
+        {
+            try
+            {
+                string[] subs = Directory.GetDirectories(dir);
+                for (int i = 0; i < subs.Length; i++)
+                {
+                    if (KycSheetAdapter.DigitsOnly(Path.GetFileName(subs[i])).Length >= 10)
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         // Settings «مجلد المستندات» — never the hidden AppData SftpCache folder.
         public static string ResolveOperatorDocsRoot(BotConfig cfg)
         {
             string configured = cfg != null ? (cfg.ScansRoot ?? "").Trim() : "";
             if (!string.IsNullOrEmpty(configured) && !IsInternalCachePath(configured))
             {
+                configured = DescendToIdFolders(configured);
                 try { return Path.GetFullPath(configured); } catch { return configured; }
             }
 
@@ -1246,10 +1327,10 @@ namespace RbaCore
                 if (lines.Length < 2) { return ids; }
                 int col = 0;
                 string header = lines[0] ?? "";
-                string[] heads = header.Split(',');
+                string[] heads = CsvUtil.ParseLine(header);
                 for (int h = 0; h < heads.Length; h++)
                 {
-                    string n = (heads[h] ?? "").Trim().Trim('"');
+                    string n = (heads[h] ?? "").Trim().Trim('"').TrimStart('\ufeff');
                     if (n.IndexOf("ID Number", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         n.IndexOf("NationalId", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         n.IndexOf("الرقم", StringComparison.Ordinal) >= 0)
@@ -1260,7 +1341,9 @@ namespace RbaCore
                 }
                 for (int i = 1; i < lines.Length && ids.Count < max; i++)
                 {
-                    string[] cells = (lines[i] ?? "").Split(',');
+                    // Quoted names/addresses carry commas — a naive Split(',') shifts the
+                    // national-id column and yields garbage ids for every later row.
+                    string[] cells = CsvUtil.ParseLine(lines[i] ?? "");
                     if (col >= cells.Length) { continue; }
                     string id = KycSheetAdapter.DigitsOnly(cells[col].Trim().Trim('"'));
                     if (id.Length >= 10) { ids.Add(id); }
@@ -1278,7 +1361,10 @@ namespace RbaCore
             {
                 for (int i = 0; i < nids.Count; i++)
                 {
-                    if (!string.IsNullOrEmpty(nids[i])) { sb.AppendLine("ls " + nids[i]); }
+                    // Leading '-' = ignore this command's failure. `sftp -b` aborts the
+                    // whole batch on the first failed command, so one client with no
+                    // remote folder used to kill the inventory for everyone after it.
+                    if (!string.IsNullOrEmpty(nids[i])) { sb.AppendLine("-ls " + nids[i]); }
                 }
             }
             sb.AppendLine("bye");
@@ -1300,7 +1386,8 @@ namespace RbaCore
                     {
                         string fn = kv.Value[i];
                         if (string.IsNullOrEmpty(fn)) { continue; }
-                        sb.AppendLine("get " + kv.Key + "/" + fn + " " + fn);
+                        // '-' keeps one failed file from aborting the remaining gets.
+                        sb.AppendLine("-get " + kv.Key + "/" + fn + " " + fn);
                     }
                 }
             }
