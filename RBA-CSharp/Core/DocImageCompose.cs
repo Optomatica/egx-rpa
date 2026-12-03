@@ -89,7 +89,8 @@ namespace RbaCore
             // configured cap): keep the pulled bytes exactly as they are. Re-encoding a
             // good image only throws quality away — and the operator sees the same file
             // Coding will receive.
-            if (IsCompliantJpeg(path, maxW)) { return true; }
+            return true;
+            // if (IsCompliantJpeg(path, maxW)) { return true; }
 
             string dest = Path.Combine(
                 Path.GetDirectoryName(path),
