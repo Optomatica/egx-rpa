@@ -875,7 +875,9 @@ namespace RbaCore
             try { Directory.CreateDirectory(cacheDocs); } catch { }
 
             FlattenImportedDocs(cacheDocs, log);
-            const int MaxSheetNids = 2000;
+            // Thousands of clients is the expected size — the only limit is a runaway guard,
+            // and the scan walks the WHOLE sheet (not just the first N unsynced rows).
+            const int MaxSheetNids = 100000;
             List<string> nids = ReadSheetNationalIds(cacheSheet, MaxSheetNids);
             // `pending` only reports how many clients have an empty DESTINATION folder.
             // It must never gate the pull: a copy sitting in a fallback root
@@ -908,23 +910,37 @@ namespace RbaCore
             string getBat = Path.Combine(Path.GetTempPath(), "rpa-sftp-get-" + Guid.NewGuid().ToString("N") + ".bat");
             try
             {
-                File.WriteAllText(listBat, BuildRemoteLsBatch(remoteInbox, nids), Encoding.ASCII);
-                string listing;
-                int exitCode;
-                string note;
-                // 447 `ls` commands took ~125s on the production link — the old flat 180s
-                // budget was one sheet growth away from killing the whole inventory.
-                int listTimeout = Math.Max(180000, nids.Count * 1500);
-                RunSftpBatch(sftpExe, port, listBat, user, host, password, listTimeout,
-                    out listing, out exitCode, out note);
-                if (string.IsNullOrEmpty(listing))
+                // One session for every client does not scale past a few hundred: 447 `ls`
+                // already took ~125s, and the session had no timeout that could actually
+                // fire. Inventory in chunks, merging the results.
+                const int LsChunkNids = 200;
+                int lsChunks = (nids.Count + LsChunkNids - 1) / LsChunkNids;
+                Dictionary<string, List<string>> remote =
+                    new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                int listExit = 0;
+                for (int c = 0; c < lsChunks; c++)
                 {
-                    log("SFTP remote inventory failed — " + SanitizeSftpLog(note, 200), "WARN");
+                    int from = c * LsChunkNids;
+                    int to = Math.Min(nids.Count, from + LsChunkNids);
+                    List<string> slice = nids.GetRange(from, to - from);
+                    File.WriteAllText(listBat, BuildRemoteLsBatch(remoteInbox, slice), Encoding.ASCII);
+                    string listing;
+                    string note;
+                    int listTimeout = Math.Max(120000, slice.Count * 2000);
+                    RunSftpBatch(sftpExe, port, listBat, user, host, password, listTimeout,
+                        out listing, out listExit, out note);
+                    Dictionary<string, List<string>> part = ParseRemoteDocsByNid(listing);
+                    int partFiles = CountMappedFiles(part);
+                    MergeRemoteDocs(remote, part);
+                    bool chunkOk = partFiles > 0;
+                    log("SFTP inventory chunk " + (c + 1) + "/" + lsChunks + " nids=" + slice.Count +
+                        " found=" + part.Count + " files=" + partFiles +
+                        " (" + (listTimeout / 1000) + "s budget) " +
+                        SanitizeSftpLog(chunkOk ? note : note + " " + listing, 200),
+                        chunkOk ? "OK" : "WARN");
                 }
-                Dictionary<string, List<string>> remote = ParseRemoteDocsByNid(listing);
                 int remoteFiles = CountMappedFiles(remote);
-                log("SFTP remote inventory files=" + remoteFiles + " nidsWithFiles=" + remote.Count +
-                    " " + SanitizeSftpLog(listing, 200), "INFO");
+                log("SFTP remote inventory files=" + remoteFiles + " nidsWithFiles=" + remote.Count, "INFO");
 
                 if (remoteFiles == 0)
                 {
@@ -933,7 +949,7 @@ namespace RbaCore
                     return;
                 }
 
-                int totalFiles = CountMappedFiles(remote);
+                int totalFiles = remoteFiles;
                 log("SFTP docs get: nids=" + remote.Count + " files=" + totalFiles +
                     " dest=" + cacheDocs, "INFO");
 
@@ -960,13 +976,14 @@ namespace RbaCore
                     File.WriteAllText(getBat, BuildNamedGetBatch(cacheDocs, remoteInbox, part), Encoding.ASCII);
                     string getListing;
                     string getNote;
+                    int getExit = 0;
                     // 4s per file plus a base — a 40-client chunk is ~80 files ≈ 5 min worst case.
                     int getTimeout = Math.Max(120000, chunkFiles * 4000);
                     // Slack for filesystem timestamp granularity, so "refreshed" cannot be
                     // satisfied by a file that was already there before this chunk started.
                     DateTime chunkStart = DateTime.Now.AddSeconds(-2);
                     RunSftpBatch(sftpExe, port, getBat, user, host, password, getTimeout,
-                        out getListing, out exitCode, out getNote);
+                        out getListing, out getExit, out getNote);
                     FlattenImportedDocs(cacheDocs, log);
 
                     int chunkOk = 0;
@@ -1070,6 +1087,21 @@ namespace RbaCore
                 if (kv.Value != null) { n += kv.Value.Count; }
             }
             return n;
+        }
+
+        // Fold one inventory chunk into the running map (the pull is chunked, the result is not).
+        private static void MergeRemoteDocs(
+            Dictionary<string, List<string>> into, Dictionary<string, List<string>> from)
+        {
+            if (into == null || from == null) { return; }
+            foreach (KeyValuePair<string, List<string>> kv in from)
+            {
+                if (kv.Value == null) { continue; }
+                for (int i = 0; i < kv.Value.Count; i++)
+                {
+                    AddRemoteFile(into, kv.Key, kv.Value[i]);
+                }
+            }
         }
 
         private static Dictionary<string, List<string>> ParseRemoteDocsByNid(string listing)
@@ -1374,6 +1406,7 @@ namespace RbaCore
                         break;
                     }
                 }
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 1; i < lines.Length && ids.Count < max; i++)
                 {
                     // Quoted names/addresses carry commas — a naive Split(',') shifts the
@@ -1381,7 +1414,9 @@ namespace RbaCore
                     string[] cells = CsvUtil.ParseLine(lines[i] ?? "");
                     if (col >= cells.Length) { continue; }
                     string id = KycSheetAdapter.DigitsOnly(cells[col].Trim().Trim('"'));
-                    if (id.Length >= 10) { ids.Add(id); }
+                    // A repeated NID is one client: dedupe so the inventory and the get
+                    // batch do not fetch the same folder twice.
+                    if (id.Length >= 10 && seen.Add(id)) { ids.Add(id); }
                 }
             }
             catch { }
