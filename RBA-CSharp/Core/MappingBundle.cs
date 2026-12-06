@@ -447,7 +447,8 @@ namespace RbaCore
             sb.AppendLine("    \"fillStepMs\": " + st.FillStepMs + ",");
             sb.AppendLine("    \"fillSettleMs\": " + st.FillSettleMs + ",");
             sb.AppendLine("    \"betweenClientsMs\": " + st.BetweenClientsMs + ",");
-            sb.AppendLine("    \"afterSaveMs\": " + st.AfterSaveMs);
+            sb.AppendLine("    \"afterSaveMs\": " + st.AfterSaveMs + ",");
+            sb.AppendLine("    \"sheetRefreshMinutes\": " + st.SheetRefreshMinutes);
             sb.AppendLine("  },");
 
             sb.AppendLine("  \"confirmedAgainst\": {");
@@ -552,6 +553,7 @@ namespace RbaCore
             if (d.ContainsKey("fillSettleMs")) { s.FillSettleMs = ToInt(d["fillSettleMs"], s.FillSettleMs); }
             if (d.ContainsKey("betweenClientsMs")) { s.BetweenClientsMs = ToInt(d["betweenClientsMs"], s.BetweenClientsMs); }
             if (d.ContainsKey("afterSaveMs")) { s.AfterSaveMs = ToInt(d["afterSaveMs"], s.AfterSaveMs); }
+            if (d.ContainsKey("sheetRefreshMinutes")) { s.SheetRefreshMinutes = ToInt(d["sheetRefreshMinutes"], s.SheetRefreshMinutes); }
             ActionPace.Normalize(s);
             return s;
         }

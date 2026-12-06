@@ -42,42 +42,74 @@ namespace RbaCore
             List<OrderedDictionary> outRows = new List<OrderedDictionary>();
             HashSet<string> usedRowIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int keptAsIs = 0;
-            for (int i = 0; i < sheet.Rows.Count; i++)
-            {
-                OrderedDictionary raw = sheet.Rows[i];
-                string rawNid = DigitsOnly(First(raw,
-                    "NationalId", "الرقم القومي", "الرقم القومى", "ID Number", "IdNumber", "ID_NUMBER"));
-                string rowId = PickRowId(
-                    First(raw, RowIdColumn, "Row ID", "rowid"), usedRowIds, outRows.Count + 1);
-                if (rawNid.Length < 10)
-                {
-                    // No usable national id: keep the record in the sheet untouched instead
-                    // of deleting it from the file that goes back to the KYC consumer. It is
-                    // never filled (OperatorFlow skips rows without a national id).
-                    SetRawRowId(raw, rowId);
-                    outRows.Add(raw);
-                    keptAsIs++;
-                    continue;
-                }
-                OrderedDictionary row = NormalizeRow(raw, outRows.Count + 1, scansRoot, defaultBroker);
-                // The KYC export carries its own RowId key — never re-key a row the export
-                // already numbered, or its consumer sees it as a new/unprocessed record.
-                row[RowIdColumn] = rowId;
-                outRows.Add(row);
-            }
-            if (keptAsIs > 0)
-            {
-                log("sheet: " + keptAsIs + " row(s) kept as-is (no usable national id) — " +
-                    "not filled, still pushed back with their RowId", "WARN");
-            }
             string outPath = path;
             // Always persist as CSV working sheet next to cache (stable for write-back).
             if (!string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase))
             {
                 outPath = Path.ChangeExtension(path, ".csv");
             }
-            CsvUtil.WriteCsv(outPath, WorkingColumns, outRows);
+            lock (SheetSync.SheetLock)
+            {
+                for (int i = 0; i < sheet.Rows.Count; i++)
+                {
+                    OrderedDictionary row;
+                    if (!ToWorkingRow(sheet.Rows[i], outRows.Count + 1, scansRoot, defaultBroker, usedRowIds, out row))
+                    {
+                        keptAsIs++;
+                    }
+                    outRows.Add(row);
+                }
+                if (keptAsIs > 0)
+                {
+                    log("sheet: " + keptAsIs + " row(s) kept as-is (no usable national id) — " +
+                        "not filled, still pushed back with their RowId", "WARN");
+                }
+                SheetSync.PersistCsv(outPath, WorkingColumns, outRows);
+            }
             return outPath;
+        }
+
+        // One source of truth for «export row → working row», shared by the session-start
+        // normalise and the mid-session server merge (SheetMerge). Normalises the row —
+        // or keeps it as-is when it has no usable national id — and registers its RowId
+        // in «usedRowIds». Returns false when the row was kept as-is.
+        internal static bool ToWorkingRow(
+            OrderedDictionary raw,
+            int position,
+            string scansRoot,
+            string defaultBroker,
+            HashSet<string> usedRowIds,
+            out OrderedDictionary row)
+        {
+            string rawNid = ExportNationalId(raw);
+            string rowId = PickRowId(ExportRowId(raw), usedRowIds, position);
+            if (rawNid.Length < 10)
+            {
+                // No usable national id: keep the record untouched instead of deleting it
+                // from the file that goes back to the KYC consumer. It is never filled.
+                SetRawRowId(raw, rowId);
+                row = raw;
+                return false;
+            }
+            OrderedDictionary normalised = NormalizeRow(raw, position, scansRoot, defaultBroker);
+            // The KYC export carries its own RowId key — never re-key a row the export
+            // already numbered, or its consumer sees it as a new/unprocessed record.
+            normalised[RowIdColumn] = rowId;
+            row = normalised;
+            return true;
+        }
+
+        // The export's own row key, when it carries one ("RowId" / "Row ID" / "rowid").
+        internal static string ExportRowId(OrderedDictionary raw)
+        {
+            return First(raw, RowIdColumn, "Row ID", "rowid");
+        }
+
+        // National id digits of an export/working row under any of the known column names.
+        internal static string ExportNationalId(OrderedDictionary raw)
+        {
+            return DigitsOnly(First(raw,
+                "NationalId", "الرقم القومي", "الرقم القومى", "ID Number", "IdNumber", "ID_NUMBER"));
         }
 
         public static OrderedDictionary NormalizeRow(
@@ -252,7 +284,11 @@ namespace RbaCore
             {
                 return false;
             }
+            lock (SheetSync.SheetLock) { return EnsureRowIdColumnLocked(csvPath); }
+        }
 
+        private static bool EnsureRowIdColumnLocked(string csvPath)
+        {
             List<string> header = new List<string>();
             try
             {
@@ -290,7 +326,7 @@ namespace RbaCore
             }
 
             if (!changed) { return false; }
-            CsvUtil.WriteCsv(csvPath, ordered.ToArray(), rows);
+            SheetSync.PersistCsv(csvPath, ordered.ToArray(), rows);
             return true;
         }
 

@@ -74,6 +74,10 @@ namespace RbaCore
         public int FillSettleMs = 550;
         public int BetweenClientsMs = 1100;
         public int AfterSaveMs = 1300;
+        // While a session runs, fetch the server's customer_kyc.csv every N minutes and
+        // append the rows the working sheet lacks (the before-push merge always runs).
+        // 0 disables the timer. Default 15.
+        public int SheetRefreshMinutes = 15;
     }
 
     public class BotConfig
@@ -170,7 +174,8 @@ namespace RbaCore
             sb.AppendLine("    \"fillStepMs\":  " + Settings.FillStepMs + ",");
             sb.AppendLine("    \"fillSettleMs\":  " + Settings.FillSettleMs + ",");
             sb.AppendLine("    \"betweenClientsMs\":  " + Settings.BetweenClientsMs + ",");
-            sb.AppendLine("    \"afterSaveMs\":  " + Settings.AfterSaveMs);
+            sb.AppendLine("    \"afterSaveMs\":  " + Settings.AfterSaveMs + ",");
+            sb.AppendLine("    \"sheetRefreshMinutes\":  " + Settings.SheetRefreshMinutes);
             sb.AppendLine("}");
             SettingsVault.WriteUtf8Locked(Path.Combine(ConfigDir, "settings.json"), sb.ToString());
             ActionPace.Apply(Settings);
@@ -411,6 +416,8 @@ namespace RbaCore
             s.FillSettleMs = ExtractInt(json, "fillSettleMs", s.FillSettleMs);
             s.BetweenClientsMs = ExtractInt(json, "betweenClientsMs", s.BetweenClientsMs);
             s.AfterSaveMs = ExtractInt(json, "afterSaveMs", s.AfterSaveMs);
+            s.SheetRefreshMinutes = ExtractInt(json, "sheetRefreshMinutes", s.SheetRefreshMinutes);
+            if (s.SheetRefreshMinutes < 0 || s.SheetRefreshMinutes > 1440) { s.SheetRefreshMinutes = 15; }
             ActionPace.Normalize(s);
         }
 

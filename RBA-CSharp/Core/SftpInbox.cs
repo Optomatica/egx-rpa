@@ -517,13 +517,302 @@ namespace RbaCore
             return "";
         }
 
+        // ---- server-copy refresh (append-only merge) ---------------------------
+        // The KYC export keeps appending rows to customer_kyc.csv while a session runs.
+        // Every push first folds those rows into the working sheet (SheetMerge), and a
+        // timer does the same every SheetRefreshMinutes so the working sheet never falls
+        // far behind. Nothing on the server is ever replaced by an older copy: when the
+        // server copy cannot be fetched, the remote push is skipped.
+        public const int DefaultRefreshMinutes = 15;
+        private static readonly object RefreshGate = new object();
+        private static System.Threading.Timer _refreshTimer;
+        private static DateTime _lastRefreshAt = DateTime.MinValue;
+
+        public static DateTime LastRefreshAt { get { return _lastRefreshAt; } }
+
+        // The file that plays the server's role in offline / local-mirror mode: the
+        // inbox sheet the session read from, else the mirror's customer_kyc.csv.
+        public static string LocalServerSheet(BotConfig cfg)
+        {
+            string localRoot = ResolveLocalRoot(cfg);
+            return FirstExistingFile(
+                LastInboxSheet,
+                RemoteSheetPath(localRoot),
+                Path.Combine(localRoot ?? "", SheetFileName));
+        }
+
+        public static bool HasLocalServerCopy(BotConfig cfg)
+        {
+            return !string.IsNullOrEmpty(LocalServerSheet(cfg));
+        }
+
+        // Start the periodic merge for the current session. Re-starting is safe.
+        public static void StartPeriodicRefresh(BotConfig cfg, Action<string, string> log)
+        {
+            if (log == null) { log = delegate(string m, string l) { }; }
+            StopPeriodicRefresh();
+            if (cfg == null) { return; }
+            int minutes = cfg.Settings != null ? cfg.Settings.SheetRefreshMinutes : DefaultRefreshMinutes;
+            if (minutes <= 0)
+            {
+                log("sheet refresh timer: off (sheetRefreshMinutes=" + minutes +
+                    ") — only the before-push merge runs", "WARN");
+                return;
+            }
+            if (!UsesRemoteCli(cfg) && !HasLocalServerCopy(cfg))
+            {
+                log("sheet refresh timer: off — no server copy to merge from (offline folder only)", "INFO");
+                return;
+            }
+            TimeSpan every = TimeSpan.FromMinutes(minutes);
+            string source = UsesRemoteCli(cfg) ? "SFTP" : "local inbox copy";
+            _refreshTimer = new System.Threading.Timer(
+                delegate(object state)
+                {
+                    // Never two merges at once. The before-push merge takes the same gate
+                    // and waits; a tick that collides with it is simply skipped — the push
+                    // merges again anyway.
+                    if (!System.Threading.Monitor.TryEnter(RefreshGate)) { return; }
+                    try
+                    {
+                        BotConfig c = state as BotConfig;
+                        if (c == null || string.IsNullOrEmpty(LastWorkingSheet)) { return; }
+                        RefreshFromServerLocked(c, LastWorkingSheet, log, "periodic");
+                    }
+                    catch (Exception ex)
+                    {
+                        TryLog(log, "periodic sheet refresh failed: " + ex.Message, "WARN");
+                    }
+                    finally
+                    {
+                        System.Threading.Monitor.Exit(RefreshGate);
+                    }
+                },
+                cfg,
+                every,
+                every);
+            log("sheet refresh timer: every " + minutes + " min the " + source +
+                " «" + SheetFileName + "» rows the working sheet lacks are appended to " +
+                (LastWorkingSheet ?? ""), "INFO");
+        }
+
+        // Logger call that can never throw: the periodic timer runs on a pool thread
+        // with no one left to catch, and the UI log throws once the form is gone.
+        private static void TryLog(Action<string, string> log, string message, string level)
+        {
+            try { if (log != null) { log(message, level); } }
+            catch { }
+        }
+
+        // Stop the timer and wait out a merge that is already running, so nothing
+        // touches the working sheet after the session ended.
+        public static void StopPeriodicRefresh()
+        {
+            System.Threading.Timer t = _refreshTimer;
+            _refreshTimer = null;
+            if (t != null)
+            {
+                try { t.Dispose(); } catch { }
+            }
+            lock (RefreshGate) { }
+        }
+
+        // Fetch the server's customer_kyc.csv as it is NOW and append the rows the
+        // working sheet lacks (SheetMerge). Blocking: a periodic merge in flight is
+        // waited for, because the caller is about to push.
+        public static SheetMergeResult RefreshFromServer(
+            BotConfig cfg, string workingSheet, Action<string, string> log, string reason)
+        {
+            lock (RefreshGate) { return RefreshFromServerLocked(cfg, workingSheet, log, reason); }
+        }
+
+        private static SheetMergeResult RefreshFromServerLocked(
+            BotConfig cfg, string workingSheet, Action<string, string> log, string reason)
+        {
+            if (log == null) { log = delegate(string m, string l) { }; }
+            SheetMergeResult r = new SheetMergeResult();
+            r.Note = "not attempted";
+            if (cfg == null || string.IsNullOrWhiteSpace(workingSheet) || !File.Exists(workingSheet))
+            {
+                r.Note = "working sheet missing";
+                return r;
+            }
+            if (!UsesRemoteCli(cfg) && PathsEqual(LocalServerSheet(cfg), workingSheet))
+            {
+                // Offline mode with the working sheet standing in for the inbox sheet:
+                // there is no second copy to learn anything from.
+                r.Ok = true;
+                r.Note = "the local inbox copy is the working sheet itself — nothing to merge";
+                log("sheet refresh (" + reason + "): " + r.Note, "INFO");
+                return r;
+            }
+            string dir = Path.Combine(Path.GetTempPath(), "rpa-merge-" + Guid.NewGuid().ToString("N"));
+            string serverCopy = Path.Combine(dir, SheetFileName);
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string note;
+                if (!TryFetchServerSheet(cfg, serverCopy, log, out note))
+                {
+                    r.Note = "server copy not fetched — " + note;
+                    log("sheet refresh (" + reason + "): " + r.Note, "WARN");
+                    return r;
+                }
+                if (!SheetMerge.HasDataRows(serverCopy))
+                {
+                    r.Note = "server copy «" + SheetFileName + "» has no data rows (" + note +
+                        ") — half-written export or wrong inbox folder?";
+                    log("sheet refresh (" + reason + "): " + r.Note, "WARN");
+                    return r;
+                }
+                r = SheetMerge.Merge(workingSheet, serverCopy, cfg.ScansRoot, "1095", log);
+                if (r.Ok)
+                {
+                    _lastRefreshAt = DateTime.Now;
+                    string level = r.Appended > 0 ? "OK" : "INFO";
+                    log("sheet refresh (" + reason + "): " + r.Summary() + " ← " + note, level);
+                    if (r.AppendedKeys.Count > 0)
+                    {
+                        log("sheet refresh: appended " + r.AppendedKeys[0] +
+                            (r.AppendedKeys.Count > 1 ? " … +" + (r.Appended - 1) + " more" : "") +
+                            " — new rows need classification before they are processed", "OK");
+                    }
+                    if (r.ChangedOnServer > 0 || r.Unkeyed > 0 || r.LocalOnly > 0)
+                    {
+                        log("sheet refresh: changedOnServer=" + r.ChangedOnServer +
+                            " (local values kept) unkeyed=" + r.Unkeyed +
+                            " localOnly=" + r.LocalOnly + " (kept)", "WARN");
+                    }
+                }
+                else
+                {
+                    log("sheet refresh (" + reason + "): " + r.Note, "WARN");
+                }
+                return r;
+            }
+            catch (Exception ex)
+            {
+                r.Ok = false;
+                r.Note = "refresh failed: " + ex.Message;
+                log("sheet refresh (" + reason + "): " + r.Note, "WARN");
+                return r;
+            }
+            finally
+            {
+                try { if (Directory.Exists(dir)) { Directory.Delete(dir, true); } } catch { }
+            }
+        }
+
+        // Bring the server's current customer_kyc.csv to «destFile» (a .csv name).
+        // Remote: a plain `get` into a fresh folder, so a landed file is the only
+        // proof of success (a failed get leaves nothing behind). Local modes: copy
+        // the inbox sheet that stands in for the server.
+        private static bool TryFetchServerSheet(
+            BotConfig cfg, string destFile, Action<string, string> log, out string note)
+        {
+            note = "";
+            if (!UsesRemoteCli(cfg))
+            {
+                string source = LocalServerSheet(cfg);
+                if (string.IsNullOrEmpty(source))
+                {
+                    note = "no local inbox copy to merge from";
+                    return false;
+                }
+                try
+                {
+                    File.Copy(source, destFile, true);
+                }
+                catch (Exception ex)
+                {
+                    note = "cannot read " + source + ": " + ex.Message;
+                    return false;
+                }
+                note = "local copy of " + source;
+                return true;
+            }
+
+            string sftpExe = FindSftpExe();
+            if (string.IsNullOrEmpty(sftpExe))
+            {
+                note = "sftp.exe not found (install OpenSSH Client)";
+                return false;
+            }
+
+            string remoteInbox = ResolveRemoteInbox(cfg);
+            string batch = Path.Combine(Path.GetTempPath(), "rpa-sftp-get-" + Guid.NewGuid().ToString("N") + ".bat");
+            string host = cfg.SftpHost.Trim();
+            int port = cfg.SftpPort > 0 ? cfg.SftpPort : BotConfig.DefaultSftpPort;
+            string user = string.IsNullOrWhiteSpace(cfg.SftpUser)
+                ? Environment.UserName
+                : cfg.SftpUser.Trim();
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("lcd " + QuoteSftp(Path.GetDirectoryName(destFile)));
+            AppendCd(sb, remoteInbox);
+            sb.AppendLine("get " + SheetFileName + " " + Path.GetFileName(destFile));
+            sb.AppendLine("bye");
+            File.WriteAllText(batch, sb.ToString(), Encoding.ASCII);
+
+            try
+            {
+                string listing;
+                int exitCode;
+                if (!RunSftpBatch(sftpExe, port, batch, user, host,
+                    cfg != null ? cfg.SftpPassword : "", 120000, out listing, out exitCode, out note))
+                {
+                    return false;
+                }
+                long size = -1;
+                try { size = new FileInfo(destFile).Length; } catch { }
+                if (size <= 0)
+                {
+                    note = "«" + SheetFileName + "» was not downloaded (sftp exit=" + exitCode +
+                        ") — check the inbox folder name and the remote file name; " +
+                        SanitizeSftpLog(listing, 300);
+                    return false;
+                }
+                note = "sftp " + user + "@" + host + ":" + port + "/" +
+                    (string.IsNullOrEmpty(remoteInbox) ? "" : remoteInbox + "/") + SheetFileName +
+                    " (" + size + " bytes, exit=" + exitCode + ")";
+                log("SFTP server copy fetched for merge → " + note, "OK");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                note = ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { File.Delete(batch); } catch { }
+            }
+        }
+
         // Write working sheet back to inbox (local mirror and/or remote SFTP when host is set).
+        //
+        // Order matters: the server's rows are merged in FIRST, so every copy written
+        // below — mirror and remote — is a superset of what the server holds. When the
+        // server copy cannot be fetched, the remote put is refused: an unverifiable
+        // server is not proof that nothing was added.
         public static void PushSheetToInbox(BotConfig cfg, string workingSheet, Action<string, string> log)
         {
             if (log == null) { log = delegate(string m, string l) { }; }
             if (string.IsNullOrWhiteSpace(workingSheet) || !File.Exists(workingSheet)) { return; }
+            bool remote = UsesRemoteCli(cfg);
             bool staleCache = string.Equals(
                 LastSyncMode, "cache-fallback", StringComparison.OrdinalIgnoreCase);
+            bool localServer = !remote && HasLocalServerCopy(cfg);
+
+            // 1) Fold in whatever the export wrote since the last sync.
+            //    Nothing to verify against (offline folder, no inbox copy) → as before.
+            bool verified = !(remote || localServer);
+            if (remote || localServer)
+            {
+                SheetMergeResult merge = RefreshFromServer(cfg, workingSheet, log, "before-push");
+                verified = merge != null && merge.Ok;
+            }
+
             try
             {
                 // The pushed sheet is what the KYC consumer reads back — it must keep the
@@ -554,24 +843,33 @@ namespace RbaCore
                 log("SFTP push failed: " + ex.Message, "WARN");
             }
 
-            if (UsesRemoteCli(cfg))
+            if (!remote) { return; }
+
+            if (!verified)
             {
-                if (staleCache)
-                {
-                    log("SFTP push: sheet came from a STALE cache (sync mode=cache-fallback) — " +
-                        "REMOTE PUSH SKIPPED so the server copy is not overwritten with old rows; " +
-                        "fix the sync (see the «was not downloaded» / «SFTP sheet get» lines)", "WARN");
-                    return;
-                }
-                string note;
-                if (!TrySftpCliUpload(cfg, workingSheet, log, out note))
-                {
-                    log("SFTP remote push failed: " + note, "WARN");
-                }
-                else
-                {
-                    log("SFTP remote push ok — " + note, "OK");
-                }
+                log("SFTP push: the server's " + SheetFileName + " could NOT be fetched and merged — " +
+                        "REMOTE PUSH SKIPPED so nothing the export added is overwritten " +
+                        "(local copies updated; see the «sheet refresh (before-push)» line). " +
+                        "These results are NOT on the server yet — fix SFTP before the next sync, " +
+                        "which replaces the cache with the server copy", "WARN");
+                return;
+            }
+            if (staleCache)
+            {
+                log("SFTP push: new server rows were merged in, but the sheet came from a STALE cache " +
+                        "(sync mode=cache-fallback) — REMOTE PUSH SKIPPED so existing rows are not " +
+                        "replaced with yesterday's values; fix the sync (see the «was not downloaded» / " +
+                        "«SFTP sheet get» lines)", "WARN");
+                return;
+            }
+            string note;
+            if (!TrySftpCliUpload(cfg, workingSheet, log, out note))
+            {
+                log("SFTP remote push failed: " + note, "WARN");
+            }
+            else
+            {
+                log("SFTP remote push ok — " + note, "OK");
             }
         }
 

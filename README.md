@@ -279,6 +279,7 @@ Important core types:
 - Do not commit live `customer_kyc.csv` with real national IDs.  
 - Do not commit admin lock secrets or real SFTP passwords in docs.  
 - Operator path must not rewrite the sheet to `Sample\Test-Save-Client.csv`.  
+- The server's `customer_kyc.csv` is never overwritten with an older copy: every push first fetches the server sheet and appends its new rows (`SheetMerge`), and the same merge runs every 15 min while a session runs (`sheetRefreshMinutes`). If the server copy cannot be fetched, the remote push is **skipped** — look for `REMOTE PUSH SKIPPED` and the `sheet refresh (before-push)` line in the log.  
 - Detailed action log is for diagnosis; turn it down when stable.  
 - Inquiry/OCR helpers may still exist in code; **production classify is manual**.
 

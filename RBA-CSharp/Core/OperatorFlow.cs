@@ -68,6 +68,28 @@ namespace RbaCore
                 return result;
             }
 
+            // The export keeps appending to the server sheet while this session runs:
+            // fold its new rows in every Settings.SheetRefreshMinutes (and once more right
+            // before every push, see SftpInbox.PushSheetToInbox) so a push never replaces
+            // them with an older copy. The timer merges into LastWorkingSheet — set it
+            // here because the تكويد path (UseExistingSheet) does not go through PrepareSheet.
+            SftpInbox.LastWorkingSheet = sheetPath;
+            SftpInbox.StartPeriodicRefresh(cfg, log);
+            try
+            {
+                return RunPrepared(opt, cfg, sheetPath, log, result);
+            }
+            finally
+            {
+                SftpInbox.StopPeriodicRefresh();
+            }
+        }
+
+        // OperatorFlow.Run after the sheet is prepared and the refresh timer started.
+        private static OperatorFlowResult RunPrepared(
+            OperatorFlowOptions opt, BotConfig cfg, string sheetPath,
+            Action<string, string> log, OperatorFlowResult result)
+        {
             SheetImportResult sheet = SheetSync.ImportClientSheet(sheetPath);
             int alreadyCoded = 0;
             List<OrderedDictionary> rows = SheetSync.FilterUnprocessed(
@@ -319,7 +341,8 @@ namespace RbaCore
                 TimeSpan age = DateTime.Now - stamped;
                 log("تكويد: sheet last written " + stamped.ToString("yyyy-MM-dd HH:mm:ss") +
                     " (" + (int)age.TotalMinutes + " min ago) — no SFTP sync in this session; " +
-                    "records added on the server since then are not in this run",
+                    "rows the export added since then are appended by the periodic refresh / the " +
+                    "before-push merge, but are NOT processed in this run (restart تكويد to pick them up)",
                     age.TotalHours >= 12 ? "WARN" : "INFO");
             }
             catch { }

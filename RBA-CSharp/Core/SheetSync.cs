@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.IO;
+using System.Text;
 using System.Threading;
 
 namespace RbaCore
@@ -27,6 +28,12 @@ namespace RbaCore
 
     public static class SheetSync
     {
+        // Every read-modify-write of a sheet (status/codes per client, XML merge,
+        // RowId ensure, server merge) runs under this gate: the operator flow writes
+        // from the UI thread and the pool thread while SftpInbox appends server rows
+        // from its refresh timer, and an unlocked writer would drop the other's rows.
+        public static readonly object SheetLock = new object();
+
         public static readonly string[] ResultArabic = new string[] {
             "الحالة", "الكود الموحد", "كود 12", "سبب الرفض", "ملاحظات", "آخر تحديث"
         };
@@ -117,6 +124,12 @@ namespace RbaCore
 
         public static SheetUpdateResult UpdateClientSheet(string path, List<OrderedDictionary> tracking)
         {
+            lock (SheetLock) { return UpdateClientSheetLocked(path, tracking); }
+        }
+
+        private static SheetUpdateResult UpdateClientSheetLocked(
+            string path, List<OrderedDictionary> tracking)
+        {
             SheetImportResult sheet = ImportClientSheet(path);
             Dictionary<string, OrderedDictionary> byId = new Dictionary<string, OrderedDictionary>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < tracking.Count; i++)
@@ -163,6 +176,11 @@ namespace RbaCore
 
         // Merge Clients*.xml NIN/CODE12 onto the branch sheet by NationalId ← ID_NUMBER.
         public static SheetUpdateResult UpdateFromCodingXml(string sheetPath, string xmlPath)
+        {
+            lock (SheetLock) { return UpdateFromCodingXmlLocked(sheetPath, xmlPath); }
+        }
+
+        private static SheetUpdateResult UpdateFromCodingXmlLocked(string sheetPath, string xmlPath)
         {
             if (string.IsNullOrWhiteSpace(sheetPath) || !File.Exists(sheetPath))
             {
@@ -251,6 +269,17 @@ namespace RbaCore
             string notes,
             bool overwriteStatus)
         {
+            lock (SheetLock) { return WriteClientStatusLocked(sheetPath, nationalId, statusAr, statusEn, notes, overwriteStatus); }
+        }
+
+        private static SheetUpdateResult WriteClientStatusLocked(
+            string sheetPath,
+            string nationalId,
+            string statusAr,
+            string statusEn,
+            string notes,
+            bool overwriteStatus)
+        {
             SheetUpdateResult ur = new SheetUpdateResult();
             if (string.IsNullOrWhiteSpace(sheetPath) || !File.Exists(sheetPath))
             {
@@ -307,6 +336,12 @@ namespace RbaCore
         }
 
         public static SheetUpdateResult WriteClientCodes(
+            string sheetPath, string nationalId, string nin, string code12)
+        {
+            lock (SheetLock) { return WriteClientCodesLocked(sheetPath, nationalId, nin, code12); }
+        }
+
+        private static SheetUpdateResult WriteClientCodesLocked(
             string sheetPath, string nationalId, string nin, string code12)
         {
             SheetUpdateResult ur = new SheetUpdateResult();
@@ -436,7 +471,6 @@ namespace RbaCore
 
         private static void PersistSheet(SheetImportResult sheet)
         {
-            string temp = sheet.Path + ".tmp";
             if (sheet.Format == "csv")
             {
                 List<string> cols = new List<string>();
@@ -444,26 +478,64 @@ namespace RbaCore
                 {
                     foreach (string k in sheet.Rows[0].Keys) { cols.Add(k); }
                 }
-                CsvUtil.WriteCsv(temp, cols.ToArray(), sheet.Rows);
+                PersistCsv(sheet.Path, cols.ToArray(), sheet.Rows);
+                return;
             }
-            else
+            string temp = sheet.Path + ".tmp";
+            XlsxWriter.ExportXlsx(sheet.Rows, temp, "Clients", true);
+            ReplaceWithRetry(temp, sheet.Path);
+        }
+
+        // CSV write that never leaves a half-written sheet behind: write beside the
+        // target, then swap it in (File.Replace is atomic on NTFS). An empty column
+        // list keeps the header the file already has. Callers hold SheetLock.
+        internal static void PersistCsv(string path, string[] columns, List<OrderedDictionary> rows)
+        {
+            string[] cols = columns ?? new string[0];
+            if (cols.Length == 0)
             {
-                XlsxWriter.ExportXlsx(sheet.Rows, temp, "Clients", true);
+                try { cols = ReadHeader(path); } catch { cols = new string[0]; }
             }
-            // Excel keeps the sheet locked while the operator has it open. Retry, and
-            // never delete the original before the replacement is safely in place.
+            string temp = path + ".tmp";
+            CsvUtil.WriteCsv(temp, cols, rows);
+            ReplaceWithRetry(temp, path);
+        }
+
+        // Header line of a CSV, trimmed, BOM stripped, without empty names.
+        internal static string[] ReadHeader(string path)
+        {
+            List<string> cols = new List<string>();
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) { return cols.ToArray(); }
+            using (StreamReader sr = new StreamReader(path, Encoding.UTF8, true))
+            {
+                string first = sr.ReadLine();
+                if (string.IsNullOrEmpty(first)) { return cols.ToArray(); }
+                string[] heads = CsvUtil.ParseLine(first);
+                for (int i = 0; i < heads.Length; i++)
+                {
+                    string h = (heads[i] ?? "").Trim().TrimStart('\ufeff');
+                    if (h.Length > 0 && !cols.Contains(h)) { cols.Add(h); }
+                }
+            }
+            return cols.ToArray();
+        }
+
+        // Excel keeps the sheet locked while the operator has it open. Retry, and
+        // never delete the original before the replacement is safely in place.
+        private static void ReplaceWithRetry(string temp, string path)
+        {
             const int Attempts = 5;
             for (int i = 0; i < Attempts; i++)
             {
                 try
                 {
-                    if (File.Exists(sheet.Path))
+                    if (File.Exists(path))
                     {
-                        File.Replace(temp, sheet.Path, null, true);
+                        File.Replace(temp, path, null, true);
                     }
                     else
                     {
-                        File.Move(temp, sheet.Path);
+                        File.Move(temp, path);
                     }
                     return;
                 }
@@ -473,7 +545,7 @@ namespace RbaCore
                     {
                         try { if (File.Exists(temp)) { File.Delete(temp); } } catch { }
                         throw new IOException(
-                            "تعذر تحديث الملف «" + sheet.Path +
+                            "تعذر تحديث الملف «" + path +
                             "» — أغلق الملف من Excel ثم أعد المحاولة.");
                     }
                     Thread.Sleep(400);
