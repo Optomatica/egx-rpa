@@ -912,8 +912,15 @@ namespace RbaCore
                 string listing;
                 int exitCode;
                 string note;
-                RunSftpBatch(sftpExe, port, listBat, user, host, password, 180000,
+                // 447 `ls` commands took ~125s on the production link — the old flat 180s
+                // budget was one sheet growth away from killing the whole inventory.
+                int listTimeout = Math.Max(180000, nids.Count * 1500);
+                RunSftpBatch(sftpExe, port, listBat, user, host, password, listTimeout,
                     out listing, out exitCode, out note);
+                if (string.IsNullOrEmpty(listing))
+                {
+                    log("SFTP remote inventory failed — " + SanitizeSftpLog(note, 200), "WARN");
+                }
                 Dictionary<string, List<string>> remote = ParseRemoteDocsByNid(listing);
                 int remoteFiles = CountMappedFiles(remote);
                 log("SFTP remote inventory files=" + remoteFiles + " nidsWithFiles=" + remote.Count +
@@ -926,29 +933,74 @@ namespace RbaCore
                     return;
                 }
 
-                foreach (KeyValuePair<string, List<string>> kv in remote)
-                {
-                    try { Directory.CreateDirectory(Path.Combine(cacheDocs, kv.Key)); } catch { }
-                    log("SFTP will pull «" + kv.Key + "» remoteFiles=" + kv.Value.Count, "INFO");
-                }
+                int totalFiles = CountMappedFiles(remote);
+                log("SFTP docs get: nids=" + remote.Count + " files=" + totalFiles +
+                    " dest=" + cacheDocs, "INFO");
 
-                File.WriteAllText(getBat, BuildNamedGetBatch(cacheDocs, remoteInbox, remote), Encoding.ASCII);
-                string getListing;
-                RunSftpBatch(sftpExe, port, getBat, user, host, password, 300000,
-                    out getListing, out exitCode, out note);
-                FlattenImportedDocs(cacheDocs, log);
-
-                int localOk = 0;
-                foreach (KeyValuePair<string, List<string>> kv in remote)
+                // One sftp session for every client used to hang/silently time out: a flat
+                // 5-minute budget for ~900 gets, and no progress at all until it ended.
+                // Pull in chunks and report each one, so a slow or failing chunk is visible
+                // and a single bad client cannot stall the rest.
+                const int ChunkNids = 40;
+                List<string> keys = new List<string>(remote.Keys);
+                int chunks = (keys.Count + ChunkNids - 1) / ChunkNids;
+                int pulledNids = 0;
+                for (int c = 0; c < chunks; c++)
                 {
-                    int n = CountFilesRecursive(Path.Combine(cacheDocs, kv.Key));
-                    if (n > 0) { localOk++; }
-                    log("SFTP get «" + kv.Key + "» files=" + n + " dest=" +
-                        Path.Combine(cacheDocs, kv.Key), n > 0 ? "OK" : "WARN");
+                    int from = c * ChunkNids;
+                    int to = Math.Min(keys.Count, from + ChunkNids);
+                    Dictionary<string, List<string>> part =
+                        new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                    for (int k = from; k < to; k++)
+                    {
+                        part[keys[k]] = remote[keys[k]];
+                        try { Directory.CreateDirectory(Path.Combine(cacheDocs, keys[k])); } catch { }
+                    }
+                    int chunkFiles = CountMappedFiles(part);
+                    File.WriteAllText(getBat, BuildNamedGetBatch(cacheDocs, remoteInbox, part), Encoding.ASCII);
+                    string getListing;
+                    string getNote;
+                    // 4s per file plus a base — a 40-client chunk is ~80 files ≈ 5 min worst case.
+                    int getTimeout = Math.Max(120000, chunkFiles * 4000);
+                    // Slack for filesystem timestamp granularity, so "refreshed" cannot be
+                    // satisfied by a file that was already there before this chunk started.
+                    DateTime chunkStart = DateTime.Now.AddSeconds(-2);
+                    RunSftpBatch(sftpExe, port, getBat, user, host, password, getTimeout,
+                        out getListing, out exitCode, out getNote);
+                    FlattenImportedDocs(cacheDocs, log);
+
+                    int chunkOk = 0;
+                    int chunkStale = 0;
+                    int chunkEmpty = 0;
+                    foreach (KeyValuePair<string, List<string>> kv in part)
+                    {
+                        string dir = Path.Combine(cacheDocs, kv.Key);
+                        int n = CountFilesRecursive(dir);
+                        int fresh = CountFilesWrittenSince(dir, chunkStart);
+                        if (fresh > 0) { chunkOk++; pulledNids++; }
+                        else if (n > 0)
+                        {
+                            // Files are there but none were rewritten: the get failed and
+                            // the old copies are masking it.
+                            chunkStale++;
+                            log("SFTP get «" + kv.Key + "» NOT refreshed (files=" + n +
+                                " dest=" + dir + ") — " + SanitizeSftpLog(getListing, 160), "WARN");
+                        }
+                        else
+                        {
+                            chunkEmpty++;
+                            log("SFTP get «" + kv.Key + "» files=0 dest=" + dir +
+                                " — " + SanitizeSftpLog(getListing, 160), "WARN");
+                        }
+                    }
+                    log("SFTP docs chunk " + (c + 1) + "/" + chunks + " nids=" + part.Count +
+                        " files=" + chunkFiles + " refreshed=" + chunkOk +
+                        " stale=" + chunkStale + " empty=" + chunkEmpty +
+                        " (" + (getTimeout / 1000) + "s budget) " + SanitizeSftpLog(getNote, 120),
+                        chunkOk > 0 ? "OK" : "WARN");
                 }
-                log("SFTP named get done pulledNids=" + localOk + "/" + remote.Count +
-                    " " + SanitizeSftpLog(getListing, 280),
-                    localOk > 0 ? "OK" : "WARN");
+                log("SFTP named get done pulledNids=" + pulledNids + "/" + remote.Count +
+                    " dest=" + cacheDocs, pulledNids > 0 ? "OK" : "WARN");
             }
             catch (Exception ex)
             {
@@ -980,6 +1032,33 @@ namespace RbaCore
                 return n;
             }
             catch { return 0; }
+        }
+
+        // Files rewritten at or after `since` — the only proof that a `get` actually
+        // landed, rather than an old copy from a previous run being counted as success.
+        private static int CountFilesWrittenSince(string dir, DateTime since)
+        {
+            int n = 0;
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) { return 0; }
+                string[] files = Directory.GetFiles(dir);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTime(files[i]) >= since) { n++; }
+                    }
+                    catch { }
+                }
+                string[] subs = Directory.GetDirectories(dir);
+                for (int i = 0; i < subs.Length; i++)
+                {
+                    n += CountFilesWrittenSince(subs[i], since);
+                }
+            }
+            catch { }
+            return n;
         }
 
         private static int CountMappedFiles(Dictionary<string, List<string>> map)
@@ -1161,53 +1240,10 @@ namespace RbaCore
                    path.IndexOf("SftpCache", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        // «مجلد المستندات» is often pointed at the SFTP mirror ROOT (…\RPA-SFTP) instead
-        // of the folder that actually holds the {NID} trees (…\RPA-SFTP\docs). Everything
-        // downstream — the pull destination, the sheet's DocsCount, attach's primary
-        // lookup — keys on <docsRoot>\{NID}, so walk one level down when the configured
-        // folder itself has no client folders.
-        private static string DescendToIdFolders(string configured)
-        {
-            if (string.IsNullOrWhiteSpace(configured) || !Directory.Exists(configured))
-            {
-                return configured;
-            }
-            if (HasIdFolders(configured)) { return configured; }
-            string[] candidates = new string[] {
-                Path.Combine(configured, DocsRelative),
-                Path.Combine(configured, InboxRelative, DocsRelative),
-                Path.Combine(configured, "kyc-imports")
-            };
-            for (int i = 0; i < candidates.Length; i++)
-            {
-                try
-                {
-                    if (Directory.Exists(candidates[i]) && HasIdFolders(candidates[i]))
-                    {
-                        return Path.GetFullPath(candidates[i]);
-                    }
-                }
-                catch { }
-            }
-            return configured;
-        }
-
-        private static bool HasIdFolders(string dir)
-        {
-            try
-            {
-                string[] subs = Directory.GetDirectories(dir);
-                for (int i = 0; i < subs.Length; i++)
-                {
-                    if (KycSheetAdapter.DigitsOnly(Path.GetFileName(subs[i])).Length >= 10)
-                    {
-                        return true;
-                    }
-                }
-            }
-            catch { }
-            return false;
-        }
+        // «مجلد المستندات» is taken verbatim: everything downstream — the pull
+        // destination, the sheet's DocsCount, attach's primary lookup — keys on
+        // <docsRoot>\{NID}. The sync logs the resolved destination, so a root that is one
+        // level too high is visible in the run log instead of being silently rewritten.
 
         // Settings «مجلد المستندات» — never the hidden AppData SftpCache folder.
         public static string ResolveOperatorDocsRoot(BotConfig cfg)
@@ -1215,7 +1251,6 @@ namespace RbaCore
             string configured = cfg != null ? (cfg.ScansRoot ?? "").Trim() : "";
             if (!string.IsNullOrEmpty(configured) && !IsInternalCachePath(configured))
             {
-                configured = DescendToIdFolders(configured);
                 try { return Path.GetFullPath(configured); } catch { return configured; }
             }
 
@@ -1484,14 +1519,37 @@ namespace RbaCore
                             lastNote = "failed to start sftp.exe";
                             continue;
                         }
-                        string stdout = p.StandardOutput.ReadToEnd();
-                        string stderr = p.StandardError.ReadToEnd();
+                        // Read BOTH pipes while the child runs. Reading stdout to the end
+                        // first deadlocks as soon as sftp fills the stderr buffer (≈4 KB):
+                        // the child blocks on the write, stdout never closes, and the
+                        // timeout below is never reached — the run just sits there.
+                        StringBuilder outBuf = new StringBuilder();
+                        StringBuilder errBuf = new StringBuilder();
+                        p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                        {
+                            if (e.Data == null) { return; }
+                            lock (outBuf) { outBuf.AppendLine(e.Data); }
+                        };
+                        p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                        {
+                            if (e.Data == null) { return; }
+                            lock (errBuf) { errBuf.AppendLine(e.Data); }
+                        };
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
                         if (!p.WaitForExit(timeoutMs))
                         {
                             try { p.Kill(); } catch { }
-                            lastNote = "sftp timeout";
+                            try { p.WaitForExit(5000); } catch { }
+                            lastNote = "sftp timeout after " + (timeoutMs / 1000) + "s";
                             continue;
                         }
+                        // Flushes the async readers once the process has exited.
+                        p.WaitForExit();
+                        string stdout;
+                        string stderr;
+                        lock (outBuf) { stdout = outBuf.ToString(); }
+                        lock (errBuf) { stderr = errBuf.ToString(); }
                         listing = (stdout ?? "") + "\n" + (stderr ?? "");
                         exitCode = p.ExitCode;
                     }
