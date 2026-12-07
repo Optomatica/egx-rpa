@@ -202,12 +202,12 @@ namespace RbaCore
             {
                 // Process every classified row (جديد / سحب / موقوف).
                 for (int i = 0; i < sheet.Rows.Count; i++) { rows.Add(sheet.Rows[i]); }
-                int alreadyCoded = 0;
-                List<OrderedDictionary> unprocessed = SheetSync.FilterUnprocessed(rows, out alreadyCoded);
-                if (alreadyCoded > 0)
+                int alreadyPulled = 0;
+                List<OrderedDictionary> unprocessed = SheetSync.FilterUnprocessed(rows, out alreadyPulled);
+                if (alreadyPulled > 0)
                 {
-                    log("SKIP " + alreadyCoded +
-                        " row(s) already coded — الكود الموحد / NIN موجود بالفعل", "INFO");
+                    log("SKIP " + alreadyPulled +
+                        " row(s) already processed — الحالة «سحب أكواد» / CODES_PULLED", "INFO");
                 }
                 rows = unprocessed;
                 rows.Sort(CompareManualFlowOrder);
@@ -235,7 +235,7 @@ namespace RbaCore
                     result.ClientsSkipped = 0;
                     result.ClientsTotal = 0;
                     result.Ok = true;
-                    result.Note = "لا يوجد صف جديد — كل الصفوف مكوّدة بالفعل (الكود الموحد / NIN موجود)";
+                    result.Note = "لا يوجد صف جديد — كل الصفوف تم سحب أكوادها بالفعل (CODES_PULLED)";
                     log(result.Note, "INFO");
                     return result;
                 }

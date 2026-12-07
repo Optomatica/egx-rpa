@@ -89,34 +89,36 @@ namespace RbaCore
             throw new Exception("no client sheet found at " + xlsx + " (or " + csv + ")");
         }
 
-        // The KYC export (customer_kyc.csv / kyc_export.csv) carries the whole history,
-        // so rows coded in an earlier run come back with الكود الموحد / NIN already set.
-        // Those must never be filled into Coding a second time.
-        public static bool HasAssignedNIN(OrderedDictionary row)
+        // A row counts as processed once its codes were pulled: the flow writes
+        // الحالة="سحب أكواد" + Status="CODES_PULLED" (EntryTest pull paths).
+        // ReadStatus prefers the Arabic column, so both spellings must match.
+        public static bool IsCodesPulledStatus(string status)
         {
-            if (row == null) { return false; }
-            string nin = CsvUtil.Get(row, "الكود الموحد", "NIN");
-            return nin != null && nin.Trim().Trim('"').Length > 0;
+            string s = (status ?? "").Trim();
+            if (s.Length == 0) { return false; }
+            return s.IndexOf("CODES_PULLED", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   s.IndexOf("سحب أكواد", StringComparison.Ordinal) >= 0;
         }
 
-        // Already processed = NIN filled and not a سحب row. سحب rows legitimately carry
-        // الكود الموحد copied by the classifier, and still need their pull step.
+        // Already processed = its codes were pulled on an earlier run. NIN alone is not
+        // proof: the classifier copies the pull code into الكود الموحد / NIN before the
+        // pull even runs (ClassifyForm.cs:366-369).
         public static bool IsAlreadyProcessed(OrderedDictionary row)
         {
-            if (!HasAssignedNIN(row)) { return false; }
-            return !OperatorDecision.IsPull(OperatorDecision.ReadStatus(row));
+            if (row == null) { return false; }
+            return IsCodesPulledStatus(OperatorDecision.ReadStatus(row));
         }
 
-        // Rows worth processing: no NIN yet (or a سحب row awaiting its pull).
+        // Rows still worth processing: codes not pulled yet.
         public static List<OrderedDictionary> FilterUnprocessed(
-            List<OrderedDictionary> rows, out int alreadyCodedCount)
+            List<OrderedDictionary> rows, out int alreadyPulledCount)
         {
-            alreadyCodedCount = 0;
+            alreadyPulledCount = 0;
             List<OrderedDictionary> keep = new List<OrderedDictionary>();
             if (rows == null) { return keep; }
             for (int i = 0; i < rows.Count; i++)
             {
-                if (IsAlreadyProcessed(rows[i])) { alreadyCodedCount++; continue; }
+                if (IsAlreadyProcessed(rows[i])) { alreadyPulledCount++; continue; }
                 keep.Add(rows[i]);
             }
             return keep;
