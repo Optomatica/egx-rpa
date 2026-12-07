@@ -30,6 +30,40 @@ namespace RbaCore
         public List<string> Entries = new List<string>();
     }
 
+    // Outcome of SftpInbox.PushSheetToInbox. «Delivered» is what a caller that changed
+    // the ROW SET (SheetPurge) needs to know: the server copy — the remote file, or the
+    // inbox/mirror sheet that stands in for it — now holds the working sheet.
+    public class SheetPushResult
+    {
+        // The config talks to a remote SFTP host.
+        public bool Remote;
+        // Remote put succeeded, or (without a remote) the local inbox/mirror copy was written.
+        public bool Delivered;
+        public string Note = "";
+    }
+
+    // Outcome of SftpInbox.DeleteRemoteDocTrees. Every requested NID ends in exactly one
+    // of NidsOk / NidsRemaining / NidsPending.
+    public class RemoteDocsDeleteResult
+    {
+        // All passes ran over every requested NID (not aborted, not stopped).
+        public bool Ok;
+        // Nothing to delete on a remote: offline / local-mirror mode has no remote docs.
+        public bool NotRemote;
+        public string Note = "";
+        public int NidsRequested;
+        // Remote {NID} folders the inventory found document images in.
+        public int NidsWithFiles;
+        public int FilesDeleted;
+        // `rm` / `rmdir` errors seen in the sftp output (a success prints nothing).
+        public int DeleteErrors;
+        // Verified by a second inventory: no listed image left.
+        public int NidsOk;
+        public List<string> Remaining = new List<string>();
+        // Not reached (stopped / aborted) or not verifiable — retry next time.
+        public List<string> Pending = new List<string>();
+    }
+
     public static class SftpInbox
     {
         public const string DefaultLocalRoot = @"C:\RPA-SFTP";
@@ -623,12 +657,38 @@ namespace RbaCore
         public static SheetMergeResult RefreshFromServer(
             BotConfig cfg, string workingSheet, Action<string, string> log, string reason)
         {
-            lock (RefreshGate) { return RefreshFromServerLocked(cfg, workingSheet, log, reason); }
+            string ignored;
+            return RefreshFromServer(cfg, workingSheet, log, reason, null, false, out ignored);
+        }
+
+        // Same, optionally leaving the fetched server copy on disk (in its own temp folder —
+        // the CALLER deletes it) so it can be compared row by row afterwards (SheetPurge).
+        // Empty «serverCopyPath» = no second copy exists (the working sheet is the inbox
+        // sheet) or nothing was fetched; «Ok» tells which. «skipKeys» (SheetMerge) names
+        // rows the purge removed locally that must not be appended back.
+        internal static SheetMergeResult RefreshFromServer(
+            BotConfig cfg, string workingSheet, Action<string, string> log, string reason,
+            HashSet<string> skipKeys, bool keepServerCopy, out string serverCopyPath)
+        {
+            serverCopyPath = "";
+            lock (RefreshGate)
+            {
+                return RefreshFromServerLocked(cfg, workingSheet, log, reason, skipKeys, keepServerCopy, out serverCopyPath);
+            }
         }
 
         private static SheetMergeResult RefreshFromServerLocked(
             BotConfig cfg, string workingSheet, Action<string, string> log, string reason)
         {
+            string ignored;
+            return RefreshFromServerLocked(cfg, workingSheet, log, reason, null, false, out ignored);
+        }
+
+        private static SheetMergeResult RefreshFromServerLocked(
+            BotConfig cfg, string workingSheet, Action<string, string> log, string reason,
+            HashSet<string> skipKeys, bool keepServerCopy, out string serverCopyPath)
+        {
+            serverCopyPath = "";
             if (log == null) { log = delegate(string m, string l) { }; }
             SheetMergeResult r = new SheetMergeResult();
             r.Note = "not attempted";
@@ -665,7 +725,8 @@ namespace RbaCore
                     log("sheet refresh (" + reason + "): " + r.Note, "WARN");
                     return r;
                 }
-                r = SheetMerge.Merge(workingSheet, serverCopy, cfg.ScansRoot, "1095", log);
+                serverCopyPath = serverCopy;
+                r = SheetMerge.Merge(workingSheet, serverCopy, cfg.ScansRoot, "1095", log, skipKeys);
                 if (r.Ok)
                 {
                     _lastRefreshAt = DateTime.Now;
@@ -677,11 +738,15 @@ namespace RbaCore
                             (r.AppendedKeys.Count > 1 ? " … +" + (r.Appended - 1) + " more" : "") +
                             " — new rows need classification before they are processed", "OK");
                     }
-                    if (r.ChangedOnServer > 0 || r.Unkeyed > 0 || r.LocalOnly > 0)
+                    bool odd = r.ChangedOnServer > 0 || r.Unkeyed > 0 || r.LocalOnly > 0;
+                    if (odd || r.Skipped > 0)
                     {
+                        // Skipped rows are the purge's own doing — expected, not a warning.
                         log("sheet refresh: changedOnServer=" + r.ChangedOnServer +
                             " (local values kept) unkeyed=" + r.Unkeyed +
-                            " localOnly=" + r.LocalOnly + " (kept)", "WARN");
+                            " localOnly=" + r.LocalOnly + " (kept)" +
+                            (r.Skipped > 0 ? " skipped=" + r.Skipped + " (rows being purged)" : ""),
+                            odd ? "WARN" : "INFO");
                     }
                 }
                 else
@@ -699,7 +764,13 @@ namespace RbaCore
             }
             finally
             {
-                try { if (Directory.Exists(dir)) { Directory.Delete(dir, true); } } catch { }
+                // A kept copy belongs to the caller once the merge succeeded.
+                bool kept = keepServerCopy && r.Ok && !string.IsNullOrEmpty(serverCopyPath);
+                if (!kept)
+                {
+                    serverCopyPath = "";
+                    try { if (Directory.Exists(dir)) { Directory.Delete(dir, true); } } catch { }
+                }
             }
         }
 
@@ -795,11 +866,25 @@ namespace RbaCore
         // below — mirror and remote — is a superset of what the server holds. When the
         // server copy cannot be fetched, the remote put is refused: an unverifiable
         // server is not proof that nothing was added.
-        public static void PushSheetToInbox(BotConfig cfg, string workingSheet, Action<string, string> log)
+        public static SheetPushResult PushSheetToInbox(BotConfig cfg, string workingSheet, Action<string, string> log)
+        {
+            return PushSheetToInbox(cfg, workingSheet, log, null);
+        }
+
+        // «skipKeys» (SheetMerge.Merge): rows the purge removed locally — the before-push
+        // merge must not append them back from the server copy they are about to leave.
+        internal static SheetPushResult PushSheetToInbox(
+            BotConfig cfg, string workingSheet, Action<string, string> log, HashSet<string> skipKeys)
         {
             if (log == null) { log = delegate(string m, string l) { }; }
-            if (string.IsNullOrWhiteSpace(workingSheet) || !File.Exists(workingSheet)) { return; }
-            bool remote = UsesRemoteCli(cfg);
+            SheetPushResult result = new SheetPushResult();
+            result.Remote = UsesRemoteCli(cfg);
+            if (string.IsNullOrWhiteSpace(workingSheet) || !File.Exists(workingSheet))
+            {
+                result.Note = "working sheet missing";
+                return result;
+            }
+            bool remote = result.Remote;
             bool staleCache = string.Equals(
                 LastSyncMode, "cache-fallback", StringComparison.OrdinalIgnoreCase);
             bool localServer = !remote && HasLocalServerCopy(cfg);
@@ -809,7 +894,9 @@ namespace RbaCore
             bool verified = !(remote || localServer);
             if (remote || localServer)
             {
-                SheetMergeResult merge = RefreshFromServer(cfg, workingSheet, log, "before-push");
+                string serverCopyPath;
+                SheetMergeResult merge = RefreshFromServer(
+                    cfg, workingSheet, log, "before-push", skipKeys, false, out serverCopyPath);
                 verified = merge != null && merge.Ok;
             }
 
@@ -837,13 +924,16 @@ namespace RbaCore
                 {
                     CopySheetTo(workingSheet, remoteSheet, log, rows);
                 }
+                // Without a remote, the inbox/mirror sheet IS the server copy.
+                if (!remote) { result.Delivered = true; }
             }
             catch (Exception ex)
             {
                 log("SFTP push failed: " + ex.Message, "WARN");
+                result.Note = "local copies failed: " + ex.Message;
             }
 
-            if (!remote) { return; }
+            if (!remote) { return result; }
 
             if (!verified)
             {
@@ -852,7 +942,8 @@ namespace RbaCore
                         "(local copies updated; see the «sheet refresh (before-push)» line). " +
                         "These results are NOT on the server yet — fix SFTP before the next sync, " +
                         "which replaces the cache with the server copy", "WARN");
-                return;
+                result.Note = "remote push skipped — server copy not fetched/merged";
+                return result;
             }
             if (staleCache)
             {
@@ -860,17 +951,22 @@ namespace RbaCore
                         "(sync mode=cache-fallback) — REMOTE PUSH SKIPPED so existing rows are not " +
                         "replaced with yesterday's values; fix the sync (see the «was not downloaded» / " +
                         "«SFTP sheet get» lines)", "WARN");
-                return;
+                result.Note = "remote push skipped — sheet came from a stale cache";
+                return result;
             }
             string note;
             if (!TrySftpCliUpload(cfg, workingSheet, log, out note))
             {
                 log("SFTP remote push failed: " + note, "WARN");
+                result.Note = "remote push failed — " + note;
             }
             else
             {
                 log("SFTP remote push ok — " + note, "OK");
+                result.Delivered = true;
+                result.Note = "remote push ok — " + note;
             }
+            return result;
         }
 
         private static bool HasRemoteHost(BotConfig cfg)
@@ -882,7 +978,7 @@ namespace RbaCore
                    !string.Equals(h, "offline", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool UsesRemoteCli(BotConfig cfg)
+        internal static bool UsesRemoteCli(BotConfig cfg)
         {
             if (cfg == null || cfg.SftpOfflineMode) { return false; }
             return HasRemoteHost(cfg);
@@ -1176,7 +1272,8 @@ namespace RbaCore
             // Thousands of clients is the expected size — the only limit is a runaway guard,
             // and the scan walks the WHOLE sheet (not just the first N unsynced rows).
             const int MaxSheetNids = 100000;
-            List<string> nids = ReadSheetNationalIds(cacheSheet, MaxSheetNids);
+            int skippedPulled = 0;
+            List<string> nids = ReadSheetNationalIds(cacheSheet, MaxSheetNids, out skippedPulled);
             // `pending` only reports how many clients have an empty DESTINATION folder.
             // It must never gate the pull: a copy sitting in a fallback root
             // (…\docs\{NID}, …\kyc-imports\{NID}) used to make every client look
@@ -1187,7 +1284,13 @@ namespace RbaCore
                 if (!ClientHasImagesExact(cacheDocs, nids[i])) { pending.Add(nids[i]); }
             }
             log("SFTP docs: destination=" + cacheDocs + " sheetNids=" + nids.Count +
+                " skippedPulled=" + skippedPulled +
                 " emptyDest=" + pending.Count + " withFiles=" + CountNidsWithImages(cacheDocs, nids), "INFO");
+            if (skippedPulled > 0)
+            {
+                log("SFTP docs: " + skippedPulled +
+                    " client(s) already CODES_PULLED not inventoried — their images are never attached again", "INFO");
+            }
             if (nids.Count == 0)
             {
                 log("SFTP docs: no national id could be read from «" + Path.GetFileName(cacheSheet) +
@@ -1524,13 +1627,15 @@ namespace RbaCore
             }
         }
 
+        // The docs roots are the same for every NID of one sync: resolve them once.
         private static int CountNidsWithImages(string cacheDocs, List<string> nids)
         {
-            int n = 0;
             if (nids == null) { return 0; }
+            string[] roots = EffectiveDocsRoots(cacheDocs);
+            int n = 0;
             for (int i = 0; i < nids.Count; i++)
             {
-                if (ClientHasImages(cacheDocs, nids[i])) { n++; }
+                if (ClientHasImages(roots, nids[i])) { n++; }
             }
             return n;
         }
@@ -1548,10 +1653,9 @@ namespace RbaCore
             catch { return false; }
         }
 
-        private static bool ClientHasImages(string cacheDocs, string nid)
+        private static bool ClientHasImages(string[] roots, string nid)
         {
-            if (string.IsNullOrEmpty(nid)) { return false; }
-            string[] roots = EffectiveDocsRoots(cacheDocs);
+            if (string.IsNullOrEmpty(nid) || roots == null) { return false; }
             for (int i = 0; i < roots.Length; i++)
             {
                 try
@@ -1679,8 +1783,14 @@ namespace RbaCore
             catch { }
         }
 
-        private static List<string> ReadSheetNationalIds(string sheetPath, int max)
+        // National ids of the sheet rows whose documents the pull may still need. A row
+        // whose codes were already pulled (الحالة «سحب أكواد» / Status CODES_PULLED) is
+        // skipped and counted in «skippedPulled»: its images are never attached again, and
+        // one `ls` plus a re-download of every image per historical client made the sync
+        // grow with the sheet's history instead of with its work.
+        private static List<string> ReadSheetNationalIds(string sheetPath, int max, out int skippedPulled)
         {
+            skippedPulled = 0;
             List<string> ids = new List<string>();
             if (string.IsNullOrEmpty(sheetPath) || !File.Exists(sheetPath) || max <= 0)
             {
@@ -1691,17 +1801,29 @@ namespace RbaCore
                 string[] lines = File.ReadAllLines(sheetPath, Encoding.UTF8);
                 if (lines.Length < 2) { return ids; }
                 int col = 0;
+                bool colFound = false;
+                int statusAr = -1;
+                int statusEn = -1;
                 string header = lines[0] ?? "";
                 string[] heads = CsvUtil.ParseLine(header);
                 for (int h = 0; h < heads.Length; h++)
                 {
                     string n = (heads[h] ?? "").Trim().Trim('"').TrimStart('\ufeff');
-                    if (n.IndexOf("ID Number", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        n.IndexOf("NationalId", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        n.IndexOf("الرقم", StringComparison.Ordinal) >= 0)
+                    if (!colFound &&
+                        (n.IndexOf("ID Number", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         n.IndexOf("NationalId", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         n.IndexOf("الرقم", StringComparison.Ordinal) >= 0))
                     {
                         col = h;
-                        break;
+                        colFound = true;
+                    }
+                    else if (statusAr < 0 && n.IndexOf("الحالة", StringComparison.Ordinal) >= 0)
+                    {
+                        statusAr = h;
+                    }
+                    else if (statusEn < 0 && n.IndexOf("Status", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        statusEn = h;
                     }
                 }
                 HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1714,11 +1836,23 @@ namespace RbaCore
                     string id = KycSheetAdapter.DigitsOnly(cells[col].Trim().Trim('"'));
                     // A repeated NID is one client: dedupe so the inventory and the get
                     // batch do not fetch the same folder twice.
-                    if (id.Length >= 10 && seen.Add(id)) { ids.Add(id); }
+                    if (id.Length < 10 || !seen.Add(id)) { continue; }
+                    if (IsPulledStatusCell(cells, statusAr) || IsPulledStatusCell(cells, statusEn))
+                    {
+                        skippedPulled++;
+                        continue;
+                    }
+                    ids.Add(id);
                 }
             }
             catch { }
             return ids;
+        }
+
+        private static bool IsPulledStatusCell(string[] cells, int col)
+        {
+            if (col < 0 || cells == null || col >= cells.Length) { return false; }
+            return SheetSync.IsCodesPulledStatus(cells[col]);
         }
 
         private static string BuildRemoteLsBatch(string remoteInbox, List<string> nids)
@@ -1760,6 +1894,282 @@ namespace RbaCore
                 }
             }
             sb.AppendLine("bye");
+            return sb.ToString();
+        }
+
+        // Remove the remote {NID} folders of clients that are finished (SheetPurge), in
+        // SFTP mode only. Three passes over the requested NIDs, chunked like the pull:
+        //   1. inventory (`ls`) — which folders hold document images;
+        //   2. delete — `-rm` every listed image, then `-rmdir` the folder;
+        //   3. inventory again — a `rm` prints nothing on success, so "not listed any
+        //      more" is the only proof the folder is gone.
+        // Only <inbox>/{NID}/<listed document image> is ever removed, and only folders the
+        // inventory listed; a folder holding other files keeps them (rmdir fails, counted).
+        // Whatever a pass could not reach or prove — stopped, auth failure, connection
+        // lost — is reported in «Pending» so the next purge retries it.
+        internal static RemoteDocsDeleteResult DeleteRemoteDocTrees(
+            BotConfig cfg, List<string> nids, Action<string, string> log, Func<bool> isCancelled)
+        {
+            if (log == null) { log = delegate(string m, string l) { }; }
+            RemoteDocsDeleteResult r = new RemoteDocsDeleteResult();
+            r.NidsRequested = nids != null ? nids.Count : 0;
+            if (nids == null || nids.Count == 0) { r.Ok = true; r.Note = "nothing to delete"; return r; }
+            if (!UsesRemoteCli(cfg))
+            {
+                r.Ok = true;
+                r.NotRemote = true;
+                r.Note = "no remote inbox in this mode";
+                return r;
+            }
+            string sftpExe = FindSftpExe();
+            if (string.IsNullOrEmpty(sftpExe))
+            {
+                r.Note = "sftp.exe not found (install OpenSSH Client)";
+                AddPending(r, nids, 0);
+                return r;
+            }
+
+            List<string> wanted = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < nids.Count; i++)
+            {
+                string d = KycSheetAdapter.DigitsOnly(nids[i] ?? "");
+                if (d.Length >= 10 && seen.Add(d)) { wanted.Add(d); }
+            }
+            if (wanted.Count == 0) { r.Ok = true; r.Note = "no usable national id"; return r; }
+
+            string remoteInbox = ResolveRemoteInbox(cfg);
+            string host = cfg.SftpHost.Trim();
+            int port = cfg.SftpPort > 0 ? cfg.SftpPort : BotConfig.DefaultSftpPort;
+            string user = string.IsNullOrWhiteSpace(cfg.SftpUser) ? Environment.UserName : cfg.SftpUser.Trim();
+            string password = cfg != null ? cfg.SftpPassword : "";
+
+            // 1) which folders hold images
+            bool aborted;
+            int covered;
+            Dictionary<string, List<string>> remote = ListRemoteDocsChunked(
+                sftpExe, port, user, host, password, remoteInbox, wanted,
+                "SFTP docs delete inventory", log, out aborted, out covered);
+            for (int i = covered; i < wanted.Count; i++) { r.Pending.Add(wanted[i]); }
+            if (aborted)
+            {
+                r.Note = "inventory aborted — nothing deleted";
+                log("SFTP docs delete: " + r.Note + " — " + r.Pending.Count + " NID(s) left for the next purge", "ERROR");
+                return r;
+            }
+
+            // 2) delete
+            List<string> keys = new List<string>(remote.Keys);
+            r.NidsWithFiles = keys.Count;
+            const int ChunkNids = 40;
+            int chunks = (keys.Count + ChunkNids - 1) / ChunkNids;
+            string delBat = Path.Combine(Path.GetTempPath(), "rpa-sftp-del-" + Guid.NewGuid().ToString("N") + ".bat");
+            List<string> verify = new List<string>();
+            try
+            {
+                for (int c = 0; c < chunks; c++)
+                {
+                    int from = c * ChunkNids;
+                    int to = Math.Min(keys.Count, from + ChunkNids);
+                    if (IsStopped(isCancelled)) { AddPending(r, keys, from); break; }
+                    Dictionary<string, List<string>> part =
+                        new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                    for (int k = from; k < to; k++) { part[keys[k]] = remote[keys[k]]; }
+                    int files = CountMappedFiles(part);
+                    File.WriteAllText(delBat, BuildDeleteBatch(remoteInbox, part), Encoding.ASCII);
+                    string listing;
+                    string note;
+                    int exitCode;
+                    // 4s per file plus a base — same budget as the get chunks.
+                    bool ran = RunSftpBatch(sftpExe, port, delBat, user, host, password,
+                        Math.Max(120000, files * 4000), out listing, out exitCode, out note);
+                    int rmErrors = CountLines(listing, "Couldn't delete");
+                    int errors = CountDeleteErrors(listing);
+                    r.DeleteErrors += errors;
+                    r.FilesDeleted += files - Math.Min(files, rmErrors);
+                    log("SFTP docs delete chunk " + (c + 1) + "/" + chunks + " nids=" + part.Count +
+                        " files=" + files + " errors=" + errors,
+                        errors > 0 ? "WARN" : "OK");
+                    if (!ran)
+                    {
+                        // Timed out, killed or could not start: this chunk is unproven and the
+                        // link is in doubt — stop here rather than fire more batches at it.
+                        AddPending(r, keys, from);
+                        r.Note = "delete stopped at chunk " + (c + 1) + " — " + note;
+                        break;
+                    }
+                    for (int k = from; k < to; k++) { verify.Add(keys[k]); }
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(delBat)) { File.Delete(delBat); } } catch { }
+            }
+
+            // 3) prove it
+            if (verify.Count > 0)
+            {
+                int verified;
+                Dictionary<string, List<string>> left = ListRemoteDocsChunked(
+                    sftpExe, port, user, host, password, remoteInbox, verify,
+                    "SFTP docs delete verify", log, out aborted, out verified);
+                for (int i = 0; i < verify.Count; i++)
+                {
+                    if (i >= verified) { r.Pending.Add(verify[i]); }
+                    else if (left.ContainsKey(verify[i])) { r.Remaining.Add(verify[i]); }
+                }
+            }
+            r.NidsOk = wanted.Count - r.Remaining.Count - r.Pending.Count;
+            r.Ok = r.Pending.Count == 0 && string.IsNullOrEmpty(r.Note);
+            log("SFTP docs delete done nids=" + wanted.Count + " withFiles=" + r.NidsWithFiles +
+                " filesDeleted=" + r.FilesDeleted + " errors=" + r.DeleteErrors +
+                " ok=" + r.NidsOk + " remaining=" + r.Remaining.Count + " pending=" + r.Pending.Count +
+                (r.Note.Length > 0 ? " (" + r.Note + ")" : ""),
+                r.Remaining.Count > 0 || r.Pending.Count > 0 ? "WARN" : "OK");
+            if (r.Remaining.Count > 0)
+            {
+                log("SFTP docs delete: still on the server — " + Sample(r.Remaining) +
+                " (retried by the next purge)", "WARN");
+            }
+            return r;
+        }
+
+        // `ls` every NID in chunks of 200 and merge the listings. «covered» is how many
+        // NIDs got their listing before an abort, so the caller knows what is unknown.
+        private static Dictionary<string, List<string>> ListRemoteDocsChunked(
+            string sftpExe, int port, string user, string host, string password,
+            string remoteInbox, List<string> nids, string label, Action<string, string> log,
+            out bool aborted, out int covered)
+        {
+            aborted = false;
+            covered = 0;
+            Dictionary<string, List<string>> remote =
+                new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            const int LsChunkNids = 200;
+            int chunks = (nids.Count + LsChunkNids - 1) / LsChunkNids;
+            string batch = Path.Combine(Path.GetTempPath(), "rpa-sftp-ls-" + Guid.NewGuid().ToString("N") + ".bat");
+            try
+            {
+                for (int c = 0; c < chunks; c++)
+                {
+                    int from = c * LsChunkNids;
+                    int to = Math.Min(nids.Count, from + LsChunkNids);
+                    List<string> slice = nids.GetRange(from, to - from);
+                    File.WriteAllText(batch, BuildRemoteLsBatch(remoteInbox, slice), Encoding.ASCII);
+                    string listing;
+                    string note;
+                    int exitCode;
+                    int timeout = Math.Max(120000, slice.Count * 2000);
+                    bool ran = RunSftpBatch(sftpExe, port, batch, user, host, password, timeout,
+                        out listing, out exitCode, out note);
+                    // A listing that did not run is NOT "no files": stop, so an empty map is
+                    // never mistaken for an empty remote folder.
+                    if (!ran)
+                    {
+                        aborted = true;
+                        log(label + " chunk " + (c + 1) + "/" + chunks + " did not run — " + note, "ERROR");
+                        break;
+                    }
+                    Dictionary<string, List<string>> part = ParseRemoteDocsByNid(listing);
+                    MergeRemoteDocs(remote, part);
+                    covered = to;
+                    log(label + " chunk " + (c + 1) + "/" + chunks + " nids=" + slice.Count +
+                        " withFiles=" + part.Count + " files=" + CountMappedFiles(part), "INFO");
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(batch)) { File.Delete(batch); } } catch { }
+            }
+            return remote;
+        }
+
+        // `-rm {NID}/<image>` for every listed image, then `-rmdir {NID}`. Relative to the
+        // remote inbox after `cd`. A name with a path separator or a non-document extension
+        // is never written into the batch.
+        private static string BuildDeleteBatch(string remoteInbox, Dictionary<string, List<string>> remote)
+        {
+            StringBuilder sb = new StringBuilder();
+            AppendCd(sb, remoteInbox);
+            if (remote != null)
+            {
+                foreach (KeyValuePair<string, List<string>> kv in remote)
+                {
+                    string nid = KycSheetAdapter.DigitsOnly(kv.Key);
+                    if (nid.Length < 10 || kv.Value == null || kv.Value.Count == 0) { continue; }
+                    int written = 0;
+                    for (int i = 0; i < kv.Value.Count; i++)
+                    {
+                        string fn = kv.Value[i];
+                        if (string.IsNullOrEmpty(fn) || fn.IndexOf('/') >= 0 || fn.IndexOf('\\') >= 0 ||
+                            !LooksLikeDocFile(fn))
+                        {
+                            continue;
+                        }
+                        sb.AppendLine("-rm " + nid + "/" + fn);
+                        written++;
+                    }
+                    if (written > 0) { sb.AppendLine("-rmdir " + nid); }
+                }
+            }
+            sb.AppendLine("bye");
+            return sb.ToString();
+        }
+
+        // A delete batch echoes only its commands; anything else it printed is a failure
+        // report (OpenSSH: "Couldn't delete file: …", "Couldn't remove directory: …").
+        private static int CountDeleteErrors(string listing)
+        {
+            if (string.IsNullOrEmpty(listing)) { return 0; }
+            int n = 0;
+            string[] lines = listing.Replace("\r", "\n").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = (lines[i] ?? "").Trim();
+                if (line.Length == 0 || line.StartsWith("sftp>", StringComparison.OrdinalIgnoreCase)) { continue; }
+                if (line.IndexOf("Couldn't", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    line.IndexOf("denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    line.IndexOf("failure", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        private static int CountLines(string listing, string text)
+        {
+            if (string.IsNullOrEmpty(listing) || string.IsNullOrEmpty(text)) { return 0; }
+            int n = 0;
+            string[] lines = listing.Replace("\r", "\n").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if ((lines[i] ?? "").IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0) { n++; }
+            }
+            return n;
+        }
+
+        private static void AddPending(RemoteDocsDeleteResult r, List<string> nids, int from)
+        {
+            for (int i = from; i < nids.Count; i++) { r.Pending.Add(nids[i]); }
+        }
+
+        private static bool IsStopped(Func<bool> isCancelled)
+        {
+            try { return isCancelled != null && isCancelled(); }
+            catch { return false; }
+        }
+
+        private static string Sample(List<string> values)
+        {
+            if (values == null || values.Count == 0) { return ""; }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < values.Count && i < 5; i++)
+            {
+                if (i > 0) { sb.Append(", "); }
+                sb.Append(values[i]);
+            }
+            if (values.Count > 5) { sb.Append(" … +").Append(values.Count - 5); }
             return sb.ToString();
         }
 

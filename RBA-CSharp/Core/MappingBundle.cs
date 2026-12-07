@@ -448,7 +448,8 @@ namespace RbaCore
             sb.AppendLine("    \"fillSettleMs\": " + st.FillSettleMs + ",");
             sb.AppendLine("    \"betweenClientsMs\": " + st.BetweenClientsMs + ",");
             sb.AppendLine("    \"afterSaveMs\": " + st.AfterSaveMs + ",");
-            sb.AppendLine("    \"sheetRefreshMinutes\": " + st.SheetRefreshMinutes);
+            sb.AppendLine("    \"sheetRefreshMinutes\": " + st.SheetRefreshMinutes + ",");
+            sb.AppendLine("    \"purgeMinAgeDays\": " + st.PurgeMinAgeDays);
             sb.AppendLine("  },");
 
             sb.AppendLine("  \"confirmedAgainst\": {");
@@ -554,6 +555,8 @@ namespace RbaCore
             if (d.ContainsKey("betweenClientsMs")) { s.BetweenClientsMs = ToInt(d["betweenClientsMs"], s.BetweenClientsMs); }
             if (d.ContainsKey("afterSaveMs")) { s.AfterSaveMs = ToInt(d["afterSaveMs"], s.AfterSaveMs); }
             if (d.ContainsKey("sheetRefreshMinutes")) { s.SheetRefreshMinutes = ToInt(d["sheetRefreshMinutes"], s.SheetRefreshMinutes); }
+            if (d.ContainsKey("purgeMinAgeDays")) { s.PurgeMinAgeDays = ToInt(d["purgeMinAgeDays"], s.PurgeMinAgeDays); }
+            if (s.PurgeMinAgeDays < 0 || s.PurgeMinAgeDays > 365) { s.PurgeMinAgeDays = BotSettings.DefaultPurgeMinAgeDays; }
             ActionPace.Normalize(s);
             return s;
         }

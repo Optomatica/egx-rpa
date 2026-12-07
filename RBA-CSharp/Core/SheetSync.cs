@@ -524,7 +524,7 @@ namespace RbaCore
 
         // Excel keeps the sheet locked while the operator has it open. Retry, and
         // never delete the original before the replacement is safely in place.
-        private static void ReplaceWithRetry(string temp, string path)
+        internal static void ReplaceWithRetry(string temp, string path)
         {
             const int Attempts = 5;
             for (int i = 0; i < Attempts; i++)

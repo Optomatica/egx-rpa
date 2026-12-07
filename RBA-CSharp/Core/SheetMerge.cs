@@ -4,13 +4,16 @@
 //
 //  The KYC export keeps appending rows while a session runs. A push that does not
 //  first fold those rows into the working sheet replaces them with an older copy.
-//  Rules — nothing is ever dropped or re-keyed:
+//  Rules — nothing is ever dropped or re-keyed by a merge:
 //    • a server row the working sheet does not have (keyed by the export's RowId,
 //      else by national id) is normalised and APPENDED, with the server's own
 //      result columns (a sibling RPA machine may already have coded it);
 //    • a row both sides have keeps every local value — the RPA owns the result
 //      columns, and a server-side edit of an export column is only REPORTED;
-//    • a row only the working sheet has stays (the RPA never deletes rows).
+//    • a row only the working sheet has stays (a merge never deletes rows);
+//    • «skipKeys» — the one exception — names rows the purge (SheetPurge) has just
+//      removed locally: the server copy still lists them until the purge's own put
+//      lands, so that push's before-push merge must not append them back.
 //  Pure logic plus one atomic rewrite of the working sheet, under SheetSync.SheetLock.
 // =============================================================================
 using System;
@@ -42,6 +45,9 @@ namespace RbaCore
         public int LocalOnly;
         // Server rows with neither RowId nor national id — cannot be keyed, skipped.
         public int Unkeyed;
+        // Server rows named by the caller's skip set (rows the purge removed locally
+        // and is about to remove from the server) — not appended back.
+        public int Skipped;
         // First few appended keys, for the log.
         public List<string> AppendedKeys = new List<string>();
 
@@ -50,7 +56,7 @@ namespace RbaCore
             return "serverRows=" + ServerRows + " localRows=" + LocalRows +
                    " appended=" + Appended + " existing=" + Existing +
                    " changedOnServer=" + ChangedOnServer + " localOnly=" + LocalOnly +
-                   " unkeyed=" + Unkeyed + " key=" + KeyMode;
+                   " unkeyed=" + Unkeyed + " skipped=" + Skipped + " key=" + KeyMode;
         }
     }
 
@@ -103,6 +109,21 @@ namespace RbaCore
             string defaultBroker,
             Action<string, string> log)
         {
+            return Merge(workingSheet, serverCopy, scansRoot, defaultBroker, log, null);
+        }
+
+        // «skipKeys»: "R:<RowId>" / "N:<nid>" of rows the purge removed locally. A server
+        // row the working sheet lacks AND that is named there is not appended back — it
+        // is on its way off the server in the same push. Rows the working sheet still
+        // has are matched as usual (the skip never hides an existing row).
+        public static SheetMergeResult Merge(
+            string workingSheet,
+            string serverCopy,
+            string scansRoot,
+            string defaultBroker,
+            Action<string, string> log,
+            HashSet<string> skipKeys)
+        {
             if (log == null) { log = delegate(string m, string l) { }; }
             SheetMergeResult r = new SheetMergeResult();
             r.ServerCopy = serverCopy ?? "";
@@ -121,7 +142,7 @@ namespace RbaCore
             {
                 try
                 {
-                    return MergeLocked(workingSheet, serverCopy, scansRoot, defaultBroker, log, r);
+                    return MergeLocked(workingSheet, serverCopy, scansRoot, defaultBroker, log, skipKeys, r);
                 }
                 catch (Exception ex)
                 {
@@ -138,6 +159,7 @@ namespace RbaCore
             string scansRoot,
             string defaultBroker,
             Action<string, string> log,
+            HashSet<string> skipKeys,
             SheetMergeResult r)
         {
             List<OrderedDictionary> server = SheetSync.ImportClientSheet(serverCopy).Rows;
@@ -188,6 +210,7 @@ namespace RbaCore
             List<int> matched = new List<int>();
             int changed = 0;
             int unkeyed = 0;
+            int skipped = 0;
             for (int s = 0; s < server.Count; s++)
             {
                 OrderedDictionary raw = server[s];
@@ -204,6 +227,11 @@ namespace RbaCore
                                 Describe(local[at]), "INFO");
                         }
                     }
+                    continue;
+                }
+                if (skipKeys != null && skipKeys.Count > 0 && IsSkipped(raw, skipKeys))
+                {
+                    skipped++;
                     continue;
                 }
                 if (!Keyable(raw, serverHasRowId))
@@ -227,7 +255,12 @@ namespace RbaCore
             r.Existing = matched.Count;
             r.ChangedOnServer = changed;
             r.Unkeyed = unkeyed;
+            r.Skipped = skipped;
             r.LocalOnly = local.Count - matched.Count;
+            if (skipped > 0)
+            {
+                log("sheet merge: " + skipped + " server row(s) not appended back — removed by the purge", "INFO");
+            }
 
             if (appended.Count > 0)
             {
@@ -256,7 +289,18 @@ namespace RbaCore
                    string.Equals(h, "rowid", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void Register(Dictionary<string, int> index, string key, int at)
+        // A server row is skipped when its RowId or its national id is named in the set.
+        internal static bool IsSkipped(OrderedDictionary raw, HashSet<string> skipKeys)
+        {
+            if (raw == null || skipKeys == null) { return false; }
+            string rid = KycSheetAdapter.ExportRowId(raw).Trim();
+            if (rid.Length > 0 && skipKeys.Contains("R:" + rid)) { return true; }
+            string nid = KycSheetAdapter.ExportNationalId(raw);
+            if (nid.Length >= 10 && skipKeys.Contains("N:" + nid)) { return true; }
+            return false;
+        }
+
+        internal static void Register(Dictionary<string, int> index, string key, int at)
         {
             if (!index.ContainsKey(key)) { index[key] = at; }
         }
@@ -271,7 +315,7 @@ namespace RbaCore
 
         // Locate the working row for a server row: RowId first, then national id — so a
         // client the export re-keyed is still recognised and never appended twice.
-        private static bool FindLocal(
+        internal static bool FindLocal(
             Dictionary<string, int> localIndex, OrderedDictionary raw, bool serverHasRowId, out int at)
         {
             at = -1;

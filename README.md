@@ -208,6 +208,7 @@ Without a good map, fill will miss controls and waste time on retries.
 | Stamp + two signatures | Overlays composed onto every KYC image |
 | Image width | Resize after sync (default 1100) |
 | **Fill pace (ms)** | Speed vs stability — defaults stay safe for VB6 |
+| **حذف المسحوب بعد (يوم)** | «تنظيف الصفوف المسحوبة» may remove a pulled row only this many days after its codes were pulled (default 7; the KYC side reads results back from the sheet) |
 
 Fill-pace defaults (do not lower blindly):
 
@@ -280,6 +281,7 @@ Important core types:
 - Do not commit admin lock secrets or real SFTP passwords in docs.  
 - Operator path must not rewrite the sheet to `Sample\Test-Save-Client.csv`.  
 - The server's `customer_kyc.csv` is never overwritten with an older copy: every push first fetches the server sheet and appends its new rows (`SheetMerge`), and the same merge runs every 15 min while a session runs (`sheetRefreshMinutes`). If the server copy cannot be fetched, the remote push is **skipped** — look for `REMOTE PUSH SKIPPED` and the `sheet refresh (before-push)` line in the log.  
+- **Keeping the sheet small.** Every sync lists and re-fetches the documents of every client row; rows already `CODES_PULLED` are skipped by the inventory, but the sheet and every status write in it still grow with its history. «تنظيف الصفوف المسحوبة» (run tab) removes the pulled rows that are on the server as `CODES_PULLED` and older than the configured age: it fetches the server's rows **first**, shows the counts, backs the sheet up, pushes, and restores the sheet if the push does not reach the server. It also deletes the local `{NID}` folders (plus orphan ones), and in SFTP mode the server's `{NID}` folders — that part takes minutes per hundred clients; «إيقاف الجلسة» stops it and the next purge retries what is left. Removed rows are listed in `state\purged-rows.csv`.  
 - Detailed action log is for diagnosis; turn it down when stable.  
 - Inquiry/OCR helpers may still exist in code; **production classify is manual**.
 

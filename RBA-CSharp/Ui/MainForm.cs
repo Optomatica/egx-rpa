@@ -44,12 +44,14 @@ namespace RbaUi
         private NumericUpDown _numFillSettle;
         private NumericUpDown _numBetweenClients;
         private NumericUpDown _numAfterSave;
+        private NumericUpDown _numPurgeAge;
         private Label _lblLogPath;
         private Label _lblSftpProbe;
         private volatile bool _stop;
         private volatile bool _running;
         private Button _btnStart;
         private Button _btnStop;
+        private Button _btnPurge;
         private System.Windows.Forms.Timer _dailyTimer;
         private DateTime _dailyRetryAfter = DateTime.MinValue;
 
@@ -168,6 +170,10 @@ namespace RbaUi
             btnTestPull.Dock = DockStyle.Top;
             btnTestPull.Click += delegate { StartSmokeTest(false); };
 
+            _btnPurge = MakeButton("تنظيف الصفوف المسحوبة", 32, false);
+            _btnPurge.Dock = DockStyle.Top;
+            _btnPurge.Click += delegate { StartPurge(); };
+
             Button btnSetup = MakeButton("فتح الإعداد…", 36, true);
             btnSetup.Dock = DockStyle.Top;
             btnSetup.Click += delegate
@@ -183,6 +189,7 @@ namespace RbaUi
 
             // Dock Top stacks reverse of add order — add bottom-first.
             left.Controls.Add(btnSetup);
+            left.Controls.Add(_btnPurge);
             left.Controls.Add(btnTestPull);
             left.Controls.Add(btnTestAdd);
             left.Controls.Add(_btnStop);
@@ -403,6 +410,14 @@ namespace RbaUi
             _cmbExportAmPm.SetBounds(left + 236, y, 64, 26);
             canvas.Controls.Add(_cmbExportAmPm);
             y += 36;
+
+            // «تنظيف الصفوف المسحوبة»: a pulled row may leave the sheet only this many
+            // days after its codes were pulled (the KYC side reads them back from it).
+            _numPurgeAge = new NumericUpDown();
+            _numPurgeAge.Minimum = 0;
+            _numPurgeAge.Maximum = 365;
+            _numPurgeAge.Value = BotSettings.DefaultPurgeMinAgeDays;
+            AddSettingsLabeledControl(canvas, "حذف المسحوب بعد (يوم)", _numPurgeAge, ref y, 90, left, labelW, fieldX, rowH);
 
             Label paceTitle = new Label();
             paceTitle.Text = "سرعة التعبئة (مللي ثانية) — الافتراضي الحالي آمن لـ Coding";
@@ -677,6 +692,11 @@ namespace RbaUi
                 _numExportMinute.Value = (m < 0 || m > 59) ? 0 : m;
             }
             if (_cmbExportAmPm != null) { _cmbExportAmPm.SelectedIndex = _cfg.Settings.DailyExportPm ? 1 : 0; }
+            if (_numPurgeAge != null)
+            {
+                int age = _cfg.Settings.PurgeMinAgeDays;
+                _numPurgeAge.Value = Math.Min(_numPurgeAge.Maximum, Math.Max(_numPurgeAge.Minimum, age));
+            }
             SetPaceBox(_numFillStep, _cfg.Settings.FillStepMs, ActionPace.DefaultOperatorStepMs);
             SetPaceBox(_numFillSettle, _cfg.Settings.FillSettleMs, ActionPace.DefaultOperatorSettleMs);
             SetPaceBox(_numBetweenClients, _cfg.Settings.BetweenClientsMs, ActionPace.DefaultBetweenClientsMs);
@@ -770,6 +790,7 @@ namespace RbaUi
             if (_numExportHour != null) { _cfg.Settings.DailyExportHour = (int)_numExportHour.Value; }
             if (_numExportMinute != null) { _cfg.Settings.DailyExportMinute = (int)_numExportMinute.Value; }
             if (_cmbExportAmPm != null) { _cfg.Settings.DailyExportPm = _cmbExportAmPm.SelectedIndex == 1; }
+            if (_numPurgeAge != null) { _cfg.Settings.PurgeMinAgeDays = (int)_numPurgeAge.Value; }
             _cfg.Settings.PostSaveConfirmExport = false;
             _cfg.Settings.ExportDateRangeYearToDate = false;
             if (_numFillStep != null) { _cfg.Settings.FillStepMs = (int)_numFillStep.Value; }
@@ -952,6 +973,7 @@ namespace RbaUi
         private void SetSessionBusy(bool busy)
         {
             if (_btnStart != null) { _btnStart.Enabled = !busy; }
+            if (_btnPurge != null) { _btnPurge.Enabled = !busy; }
             if (_btnStop != null)
             {
                 _btnStop.Enabled = true;
@@ -1069,6 +1091,90 @@ namespace RbaUi
         private void StartCycle()
         {
             ChooseStartMode();
+        }
+
+        // «تنظيف الصفوف المسحوبة»: remove DELIVERED CODES_PULLED rows and their {NID}
+        // folders. The server's rows are fetched first (SheetPurge.Plan), the operator
+        // confirms the counts, then it runs on the pool like a session — «إيقاف الجلسة»
+        // stops the remote folder pass; whatever is left is retried next time.
+        private void StartPurge()
+        {
+            if (_running) { return; }
+            if (!SettingsLock.EnsureUnlocked(this)) { return; }
+            PersistSettingsFromUi();
+            _stop = false;
+            _running = true;
+            SetSessionBusy(true);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                PurgePlan plan = null;
+                try
+                {
+                    ActionLog.BeginSession("purge");
+                    Log("purge: fetching the server's rows first…", "INFO");
+                    plan = SheetPurge.Plan(_cfg, Log);
+                    if (!plan.Ok)
+                    {
+                        Log(plan.Note, "WARN");
+                        ShowPurgeMessage(plan.Note, "تنظيف الصفوف المسحوبة", MessageBoxIcon.Warning);
+                        return;
+                    }
+                    if (plan.RemovableRows == 0 && plan.OrphanFolders.Count == 0 && plan.RemoteNids == 0)
+                    {
+                        string none = "لا يوجد شيء لتنظيفه.\n\nالصفوف: " + plan.RowsBefore +
+                            "   مسحوب لكنه غير مُسلّم للخادم: " + plan.UndeliveredRows +
+                            "   مسحوب منذ أقل من " + plan.MinAgeDays + " يوم: " + plan.TooRecentRows;
+                        Log("purge: nothing to do — " + none.Replace("\n", " "), "INFO");
+                        ShowPurgeMessage(none, "تنظيف الصفوف المسحوبة", MessageBoxIcon.Information);
+                        return;
+                    }
+
+                    string text = SheetPurge.DescribePlan(plan);
+                    bool yes = false;
+                    Invoke(new Action(delegate
+                    {
+                        yes = MessageBox.Show(this, text, "تنظيف الصفوف المسحوبة",
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                            MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+                    }));
+                    if (!yes)
+                    {
+                        Log("purge: cancelled by the operator", "INFO");
+                        return;
+                    }
+
+                    PurgeResult r = SheetPurge.Execute(plan, _cfg, Log, delegate { return _stop; });
+                    _cfg = BotConfig.Load(_cfg.BaseDir);
+                    Log(r.Note ?? "", r.Ok ? (r.Stopped ? "WARN" : "OK") : "ERROR");
+                    ShowPurgeMessage(SheetPurge.DescribeResult(r), "تنظيف الصفوف المسحوبة",
+                        r.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                }
+                catch (Exception ex)
+                {
+                    Log("purge: " + ex.Message, "ERROR");
+                    ShowPurgeMessage("توقف التنظيف: " + ex.Message, "تنظيف الصفوف المسحوبة", MessageBoxIcon.Error);
+                }
+                finally
+                {
+                    if (plan != null) { plan.Release(); }
+                    try { ActionLog.EndSession("purge done"); } catch { }
+                    BeginInvoke(new Action(delegate
+                    {
+                        _running = false;
+                        SetSessionBusy(false);
+                        RefreshTracking();
+                        RefreshRuns();
+                    }));
+                }
+            });
+        }
+
+        private void ShowPurgeMessage(string text, string title, MessageBoxIcon icon)
+        {
+            BeginInvoke(new Action(delegate
+            {
+                MessageBox.Show(this, text, title, MessageBoxButtons.OK, icon);
+            }));
         }
 
         private void RunCycle()

@@ -78,6 +78,11 @@ namespace RbaCore
         // append the rows the working sheet lacks (the before-push merge always runs).
         // 0 disables the timer. Default 15.
         public int SheetRefreshMinutes = 15;
+        // «تنظيف الصفوف المسحوبة» removes a CODES_PULLED row only when it was pulled at
+        // least this many days ago: the KYC side reads results back from customer_kyc.csv,
+        // and a row removed before that read is a result nobody saw. 0 = no minimum.
+        public const int DefaultPurgeMinAgeDays = 2;
+        public int PurgeMinAgeDays = DefaultPurgeMinAgeDays;
     }
 
     public class BotConfig
@@ -175,7 +180,8 @@ namespace RbaCore
             sb.AppendLine("    \"fillSettleMs\":  " + Settings.FillSettleMs + ",");
             sb.AppendLine("    \"betweenClientsMs\":  " + Settings.BetweenClientsMs + ",");
             sb.AppendLine("    \"afterSaveMs\":  " + Settings.AfterSaveMs + ",");
-            sb.AppendLine("    \"sheetRefreshMinutes\":  " + Settings.SheetRefreshMinutes);
+            sb.AppendLine("    \"sheetRefreshMinutes\":  " + Settings.SheetRefreshMinutes + ",");
+            sb.AppendLine("    \"purgeMinAgeDays\":  " + Settings.PurgeMinAgeDays);
             sb.AppendLine("}");
             SettingsVault.WriteUtf8Locked(Path.Combine(ConfigDir, "settings.json"), sb.ToString());
             ActionPace.Apply(Settings);
@@ -418,6 +424,8 @@ namespace RbaCore
             s.AfterSaveMs = ExtractInt(json, "afterSaveMs", s.AfterSaveMs);
             s.SheetRefreshMinutes = ExtractInt(json, "sheetRefreshMinutes", s.SheetRefreshMinutes);
             if (s.SheetRefreshMinutes < 0 || s.SheetRefreshMinutes > 1440) { s.SheetRefreshMinutes = 15; }
+            s.PurgeMinAgeDays = ExtractInt(json, "purgeMinAgeDays", s.PurgeMinAgeDays);
+            if (s.PurgeMinAgeDays < 0 || s.PurgeMinAgeDays > 365) { s.PurgeMinAgeDays = BotSettings.DefaultPurgeMinAgeDays; }
             ActionPace.Normalize(s);
         }
 

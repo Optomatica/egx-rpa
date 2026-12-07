@@ -273,16 +273,18 @@ namespace RpaTools
 
             StringBuilder server = new StringBuilder();
             server.AppendLine(export.ToString().TrimEnd('\r', '\n'));
-            server.AppendLine(ExportRow(2, 2, "01000000002") + ",CODED,99887766554433");
+            // Pulled by a sibling machine: Status CODES_PULLED is what makes a row
+            // "already processed" for the robot (SheetSync.IsAlreadyProcessed).
+            server.AppendLine(ExportRow(2, 2, "01000000002") + ",CODES_PULLED,99887766554433");
             string serverCopy = Path.Combine(dir, "server.csv");
             WriteAll(serverCopy, server.ToString());
 
             SheetMergeResult r = SheetMerge.Merge(working, serverCopy, docs, "1095", log);
             Check(r.Ok && r.Appended == 1, "appended=1");
             List<OrderedDictionary> rows = CsvUtil.ReadCsv(working);
-            Check(CsvUtil.Get(rows[1], "Status", "") == "CODED" && CsvUtil.Get(rows[1], "NIN", "") == "99887766554433",
-                "appended row carries the server's CODED/NIN");
-            Check(SheetSync.IsAlreadyProcessed(rows[1]), "appended row is already-processed for the robot");
+            Check(CsvUtil.Get(rows[1], "Status", "") == "CODES_PULLED" && CsvUtil.Get(rows[1], "NIN", "") == "99887766554433",
+                "appended row carries the server's CODES_PULLED/NIN");
+            Check(SheetSync.IsAlreadyProcessed(rows[1]), "appended row is already-processed (CODES_PULLED) for the robot");
         }
 
         // --------------------------------------------------- 6. concurrent writes
