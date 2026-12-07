@@ -21,6 +21,10 @@ namespace RbaUi
         private ToolStripStatusLabel _status;
         private ProgressBar _progress;
         private DataGridView _trkGrid;
+        private TextBox _trkSearch;
+        private Label _trkCount;
+        private List<OrderedDictionary> _trkRows;
+        private System.Windows.Forms.Timer _trkFilterTimer;
         private DataGridView _runsGrid;
         private TextBox _txtSftp;
         private TextBox _txtSftpHost;
@@ -237,6 +241,35 @@ namespace RbaUi
             };
             bar.Controls.Add(btnRefresh);
             bar.Controls.Add(btnOpen);
+
+            Label lblSearch = new Label();
+            lblSearch.Text = "بحث:";
+            lblSearch.TextAlign = ContentAlignment.MiddleLeft;
+            lblSearch.SetBounds(272, 9, 36, 24);
+            bar.Controls.Add(lblSearch);
+
+            _trkSearch = new TextBox();
+            _trkSearch.SetBounds(312, 8, 190, 24);
+            _trkFilterTimer = new System.Windows.Forms.Timer();
+            _trkFilterTimer.Interval = 250;
+            _trkFilterTimer.Tick += delegate { _trkFilterTimer.Stop(); ApplyTrackFilter(); };
+            _trkSearch.TextChanged += delegate
+            {
+                _trkFilterTimer.Stop();
+                _trkFilterTimer.Start();
+            };
+            _trkSearch.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) { _trkSearch.Clear(); e.SuppressKeyPress = true; }
+            };
+            bar.Controls.Add(_trkSearch);
+
+            _trkCount = new Label();
+            _trkCount.ForeColor = UiTheme.InkMuted;
+            _trkCount.TextAlign = ContentAlignment.MiddleLeft;
+            _trkCount.SetBounds(510, 9, 170, 24);
+            bar.Controls.Add(_trkCount);
+
             tab.Controls.Add(bar);
 
             _trkGrid = new DataGridView();
@@ -885,21 +918,66 @@ namespace RbaUi
 
         private void RefreshTracking()
         {
+            _trkRows = RunTracker.LoadTracking(_cfg.TrackingPath);
+            ApplyTrackFilter();
+        }
+
+        private void ApplyTrackFilter()
+        {
+            if (_trkGrid == null) { return; }
+            string q = NormalizeTrackQuery(_trkSearch != null ? _trkSearch.Text : "");
+            int total = _trkRows != null ? _trkRows.Count : 0;
+            _trkGrid.SuspendLayout();
             _trkGrid.Rows.Clear();
-            List<OrderedDictionary> rows = RunTracker.LoadTracking(_cfg.TrackingPath);
-            for (int i = 0; i < rows.Count; i++)
+            int shown = 0;
+            if (_trkRows != null)
             {
-                OrderedDictionary r = rows[i];
-                _trkGrid.Rows.Add(
-                    CsvUtil.Get(r, "NationalId", ""),
-                    CsvUtil.Get(r, "Name", ""),
-                    CsvUtil.Get(r, "Status", ""),
-                    CsvUtil.Get(r, "NIN", ""),
-                    CsvUtil.Get(r, "CODE12", ""),
-                    CsvUtil.Get(r, "RejectReason", ""),
-                    CsvUtil.Get(r, "Notes", ""),
-                    CsvUtil.Get(r, "LastUpdated", ""));
+                for (int i = 0; i < _trkRows.Count; i++)
+                {
+                    OrderedDictionary r = _trkRows[i];
+                    if (q.Length > 0 && !TrackRowMatches(r, q)) { continue; }
+                    _trkGrid.Rows.Add(
+                        CsvUtil.Get(r, "NationalId", ""),
+                        CsvUtil.Get(r, "Name", ""),
+                        CsvUtil.Get(r, "Status", ""),
+                        CsvUtil.Get(r, "NIN", ""),
+                        CsvUtil.Get(r, "CODE12", ""),
+                        CsvUtil.Get(r, "RejectReason", ""),
+                        CsvUtil.Get(r, "Notes", ""),
+                        CsvUtil.Get(r, "LastUpdated", ""));
+                    shown++;
+                }
             }
+            _trkGrid.ResumeLayout();
+            if (_trkCount != null)
+            {
+                _trkCount.Text = q.Length > 0
+                    ? "ظاهر " + shown.ToString() + " من " + total.ToString()
+                    : "الصفوف: " + total.ToString();
+            }
+        }
+
+        private static bool TrackRowMatches(OrderedDictionary r, string q)
+        {
+            string[] keys = new string[] { "NationalId", "Name", "Status", "NIN", "CODE12", "RejectReason", "Notes", "LastUpdated" };
+            for (int i = 0; i < keys.Length; i++)
+            {
+                string v = CsvUtil.Get(r, keys[i], "");
+                if (v.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+            }
+            return false;
+        }
+
+        private static string NormalizeTrackQuery(string s)
+        {
+            string t = (s ?? "").Trim();
+            char[] a = t.ToCharArray();
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (a[i] >= '٠' && a[i] <= '٩') { a[i] = (char)('0' + (a[i] - '٠')); }
+                else if (a[i] >= '۰' && a[i] <= '۹') { a[i] = (char)('0' + (a[i] - '۰')); }
+            }
+            return new string(a);
         }
 
         private void RefreshRuns()
