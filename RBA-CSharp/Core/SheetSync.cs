@@ -31,7 +31,7 @@ namespace RbaCore
         // Every read-modify-write of a sheet (status/codes per client, XML merge,
         // RowId ensure, server merge) runs under this gate: the operator flow writes
         // from the UI thread and the pool thread while SftpInbox appends server rows
-        // from its refresh timer, and an unlocked writer would drop the other's rows.
+        // from the before-push merge or the purge, and an unlocked writer would drop the other's rows.
         public static readonly object SheetLock = new object();
 
         public static readonly string[] ResultArabic = new string[] {
@@ -401,7 +401,7 @@ namespace RbaCore
                     if (key.StartsWith("R:", StringComparison.Ordinal))
                     {
                         // RowId-scoped: never touch a row owned by another key (e.g. a
-                        // same-NID twin the periodic server merge appended).
+                        // same-NID twin the before-push server merge appended).
                         match = string.Equals(
                             CsvUtil.Get(row, KycSheetAdapter.RowIdColumn, "").Trim(),
                             key.Substring(2), StringComparison.OrdinalIgnoreCase);

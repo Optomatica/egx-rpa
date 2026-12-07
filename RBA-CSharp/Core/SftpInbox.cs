@@ -553,13 +553,12 @@ namespace RbaCore
 
         // ---- server-copy refresh (append-only merge) ---------------------------
         // The KYC export keeps appending rows to customer_kyc.csv while a session runs.
-        // Every push first folds those rows into the working sheet (SheetMerge), and a
-        // timer does the same every SheetRefreshMinutes so the working sheet never falls
-        // far behind. Nothing on the server is ever replaced by an older copy: when the
-        // server copy cannot be fetched, the remote push is skipped.
-        public const int DefaultRefreshMinutes = 15;
+        // Every push first folds those rows into the working sheet (SheetMerge) so
+        // nothing on the server is ever replaced by an older copy: when the server copy
+        // cannot be fetched, the remote push is skipped. There is deliberately NO
+        // periodic refresh — new rows are pulled at job start (Sync) and otherwise only
+        // arrive through this before-push merge (operator request 2026-12-08).
         private static readonly object RefreshGate = new object();
-        private static System.Threading.Timer _refreshTimer;
         private static DateTime _lastRefreshAt = DateTime.MinValue;
 
         public static DateTime LastRefreshAt { get { return _lastRefreshAt; } }
@@ -580,80 +579,9 @@ namespace RbaCore
             return !string.IsNullOrEmpty(LocalServerSheet(cfg));
         }
 
-        // Start the periodic merge for the current session. Re-starting is safe.
-        public static void StartPeriodicRefresh(BotConfig cfg, Action<string, string> log)
-        {
-            if (log == null) { log = delegate(string m, string l) { }; }
-            StopPeriodicRefresh();
-            if (cfg == null) { return; }
-            int minutes = cfg.Settings != null ? cfg.Settings.SheetRefreshMinutes : DefaultRefreshMinutes;
-            if (minutes <= 0)
-            {
-                log("sheet refresh timer: off (sheetRefreshMinutes=" + minutes +
-                    ") — only the before-push merge runs", "WARN");
-                return;
-            }
-            if (!UsesRemoteCli(cfg) && !HasLocalServerCopy(cfg))
-            {
-                log("sheet refresh timer: off — no server copy to merge from (offline folder only)", "INFO");
-                return;
-            }
-            TimeSpan every = TimeSpan.FromMinutes(minutes);
-            string source = UsesRemoteCli(cfg) ? "SFTP" : "local inbox copy";
-            _refreshTimer = new System.Threading.Timer(
-                delegate(object state)
-                {
-                    // Never two merges at once. The before-push merge takes the same gate
-                    // and waits; a tick that collides with it is simply skipped — the push
-                    // merges again anyway.
-                    if (!System.Threading.Monitor.TryEnter(RefreshGate)) { return; }
-                    try
-                    {
-                        BotConfig c = state as BotConfig;
-                        if (c == null || string.IsNullOrEmpty(LastWorkingSheet)) { return; }
-                        RefreshFromServerLocked(c, LastWorkingSheet, log, "periodic");
-                    }
-                    catch (Exception ex)
-                    {
-                        TryLog(log, "periodic sheet refresh failed: " + ex.Message, "WARN");
-                    }
-                    finally
-                    {
-                        System.Threading.Monitor.Exit(RefreshGate);
-                    }
-                },
-                cfg,
-                every,
-                every);
-            log("sheet refresh timer: every " + minutes + " min the " + source +
-                " «" + SheetFileName + "» rows the working sheet lacks are appended to " +
-                (LastWorkingSheet ?? ""), "INFO");
-        }
-
-        // Logger call that can never throw: the periodic timer runs on a pool thread
-        // with no one left to catch, and the UI log throws once the form is gone.
-        private static void TryLog(Action<string, string> log, string message, string level)
-        {
-            try { if (log != null) { log(message, level); } }
-            catch { }
-        }
-
-        // Stop the timer and wait out a merge that is already running, so nothing
-        // touches the working sheet after the session ended.
-        public static void StopPeriodicRefresh()
-        {
-            System.Threading.Timer t = _refreshTimer;
-            _refreshTimer = null;
-            if (t != null)
-            {
-                try { t.Dispose(); } catch { }
-            }
-            lock (RefreshGate) { }
-        }
-
         // Fetch the server's customer_kyc.csv as it is NOW and append the rows the
-        // working sheet lacks (SheetMerge). Blocking: a periodic merge in flight is
-        // waited for, because the caller is about to push.
+        // working sheet lacks (SheetMerge). Runs under RefreshGate: the purge and the
+        // before-push merge never fold rows in at the same time.
         public static SheetMergeResult RefreshFromServer(
             BotConfig cfg, string workingSheet, Action<string, string> log, string reason)
         {

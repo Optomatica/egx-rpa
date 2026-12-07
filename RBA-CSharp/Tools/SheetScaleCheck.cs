@@ -19,7 +19,7 @@
 //    filter        ImportClientSheet + FilterUnprocessed   OperatorFlow.RunPrepared
 //    status-write  SheetSync.WriteClientStatus             ONE client's status: whole-file
 //                                                          read-modify-write (2-4 per client)
-//    merge         SheetMerge.Merge (+N new server rows)   before EVERY push + periodic timer
+//    merge         SheetMerge.Merge (+N new server rows)   before EVERY push (no periodic timer)
 //    rowid-ensure  KycSheetAdapter.EnsureRowIdColumn       before every push (reads all)
 //    nids          SftpInbox.ReadSheetNationalIds          feeds the remote docs inventory
 //    tracking      RunTracker.SaveTracking                 once per processed client

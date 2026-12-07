@@ -384,10 +384,6 @@ namespace RpaTools
             Check(CsvUtil.Get(mirrorRows[4], "RowId", "") == "5" && CsvUtil.Get(mirrorRows[4], "NationalId", "") == Nid(5),
                 "inbox sheet carries the export's appended row 5");
             Check(SftpInbox.LastRefreshAt > DateTime.MinValue, "refresh timestamp recorded");
-
-            SftpInbox.StartPeriodicRefresh(cfg, log);
-            Check(SftpInbox.LastRefreshAt > DateTime.MinValue, "timer start accepted in local-mirror mode");
-            SftpInbox.StopPeriodicRefresh();
         }
     }
 }

@@ -448,7 +448,6 @@ namespace RbaCore
             sb.AppendLine("    \"fillSettleMs\": " + st.FillSettleMs + ",");
             sb.AppendLine("    \"betweenClientsMs\": " + st.BetweenClientsMs + ",");
             sb.AppendLine("    \"afterSaveMs\": " + st.AfterSaveMs + ",");
-            sb.AppendLine("    \"sheetRefreshMinutes\": " + st.SheetRefreshMinutes + ",");
             sb.AppendLine("    \"purgeMinAgeDays\": " + st.PurgeMinAgeDays);
             sb.AppendLine("  },");
 
@@ -554,7 +553,6 @@ namespace RbaCore
             if (d.ContainsKey("fillSettleMs")) { s.FillSettleMs = ToInt(d["fillSettleMs"], s.FillSettleMs); }
             if (d.ContainsKey("betweenClientsMs")) { s.BetweenClientsMs = ToInt(d["betweenClientsMs"], s.BetweenClientsMs); }
             if (d.ContainsKey("afterSaveMs")) { s.AfterSaveMs = ToInt(d["afterSaveMs"], s.AfterSaveMs); }
-            if (d.ContainsKey("sheetRefreshMinutes")) { s.SheetRefreshMinutes = ToInt(d["sheetRefreshMinutes"], s.SheetRefreshMinutes); }
             if (d.ContainsKey("purgeMinAgeDays")) { s.PurgeMinAgeDays = ToInt(d["purgeMinAgeDays"], s.PurgeMinAgeDays); }
             // The floor is 1 day — a pulled row is never purged the day it was pulled.
             if (s.PurgeMinAgeDays < 1 || s.PurgeMinAgeDays > 365) { s.PurgeMinAgeDays = BotSettings.DefaultPurgeMinAgeDays; }
