@@ -1,5 +1,7 @@
 // =============================================================================
-//  ClassifyForm.cs - one client at a time: جديد / سحب / رفض + الكود الموحد.
+//  ClassifyForm.cs - one client at a time: جديد / سحب / رفض / مسحوب + رجوع.
+//  The form only validates input and renders; every sheet write and all session
+//  bookkeeping (trail, undo snapshots, counters) lives in RbaCore.ClassifySession.
 // =============================================================================
 using System;
 using System.Collections.Generic;
@@ -12,11 +14,10 @@ namespace RbaUi
 {
     public class ClassifyForm : Form
     {
-        private readonly string _sheetPath;
         private readonly List<OrderedDictionary> _rows;
         private readonly Action<string, string> _log;
         private readonly BotConfig _cfg;
-        private int _index;
+        private readonly ClassifySession _session;
         private Label _lblProgress;
         private Label _lblName;
         private Label _lblNid;
@@ -29,10 +30,10 @@ namespace RbaUi
         private ComboBox _cmbReject;
         private TextBox _txtRejectOther;
         private Label _lblRejectOther;
-        private bool _finished;
+        private Button _btnBack;
 
-        public int ClassifiedCount { get; private set; }
-        public bool Completed { get { return _finished; } }
+        public int ClassifiedCount { get { return _session.ClassifiedCount; } }
+        public bool Completed { get { return _session.Finished; } }
 
         public ClassifyForm(string sheetPath, List<OrderedDictionary> rows, Action<string, string> log)
             : this(sheetPath, rows, log, null)
@@ -42,11 +43,10 @@ namespace RbaUi
         public ClassifyForm(
             string sheetPath, List<OrderedDictionary> rows, Action<string, string> log, BotConfig cfg)
         {
-            _sheetPath = sheetPath;
             _rows = rows ?? new List<OrderedDictionary>();
             _log = log ?? (delegate(string m, string l) { });
             _cfg = cfg;
-            _index = 0;
+            _session = new ClassifySession(sheetPath, _rows, _log);
 
             Text = "استعلام — جديد / سحب / رفض";
             RightToLeft = RightToLeft.Yes;
@@ -72,7 +72,7 @@ namespace RbaUi
             _lblStatus.ForeColor = UiTheme.InkMuted;
 
             Label codeHint = MakeLabel(16, 208, 588, 20, "Segoe UI", 9f);
-            codeHint.Text = "الكود الموحد — مطلوب عند اختيار «سحب» (أي عدد من الأرقام)";
+            codeHint.Text = "الكود الموحد — مطلوب عند اختيار «سحب» (أي عدد من الأرقام) · اختياري عند «مسحوب»";
 
             _txtCode12 = new TextBox();
             _txtCode12.SetBounds(16, 230, 588, 30);
@@ -122,10 +122,23 @@ namespace RbaUi
             Button btnReject = BigButton("رفض", 436, 392, Color.FromArgb(150, 40, 50));
             btnReject.Click += delegate { Decide(OperatorDecision.RejectedAr, OperatorDecision.RejectedEn, false, true); };
 
+            // «مسحوب» — the client's code was pulled by hand outside the robot; the
+            // row leaves the robot's queue (sheet-only fact, tracking.csv untouched).
+            Button btnPulled = UiTheme.MakeButton("مسحوب — تم سحب الكود يدويًا خارج الروبوت", false);
+            btnPulled.SetBounds(16, 456, 648, 38);
+            btnPulled.Click += delegate { MarkPulled(); };
+            Controls.Add(btnPulled);
+
             Button btnSkip = UiTheme.MakeButton("تخطي الحالي", false);
             btnSkip.SetBounds(16, 558, 150, 34);
-            btnSkip.Click += delegate { Advance(); };
+            btnSkip.Click += delegate { RenderDecisionResult(_session.MoveNext()); };
             Controls.Add(btnSkip);
+
+            _btnBack = UiTheme.MakeButton("رجوع", false);
+            _btnBack.SetBounds(180, 558, 236, 34);
+            _btnBack.Enabled = false;
+            _btnBack.Click += delegate { GoBack(); };
+            Controls.Add(_btnBack);
 
             Button btnDone = UiTheme.MakeButton("إنهاء التصنيف", true);
             btnDone.SetBounds(430, 558, 174, 34);
@@ -139,11 +152,11 @@ namespace RbaUi
                         ".\nإنهاء الآن يتركهم بلا قرار.\n\nإغلاق على كده؟",
                         "إنهاء التصنيف", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                     if (ask != DialogResult.Yes) { return; }
-                    _finished = false;
+                    _session.Finished = false;
                 }
                 else
                 {
-                    _finished = true;
+                    _session.Finished = true;
                 }
                 DialogResult = DialogResult.OK;
                 Close();
@@ -352,38 +365,26 @@ namespace RbaUi
 
         private int CountPending()
         {
-            int n = 0;
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                if (OperatorDecision.NeedsClassify(OperatorDecision.ReadStatus(_rows[i]))) { n++; }
-            }
-            return n;
-        }
-
-        private int FirstPendingIndex()
-        {
-            for (int i = 0; i < _rows.Count; i++)
-            {
-                if (OperatorDecision.NeedsClassify(OperatorDecision.ReadStatus(_rows[i])))
-                {
-                    return i;
-                }
-            }
-            return -1;
+            return _session.CountPending();
         }
 
         private void ShowCurrent()
         {
-            if (_rows.Count == 0)
+            // رجوع lights up whenever there is a previous trail entry to move to, or
+            // the shown trail tip carries a decision that can be undone in place.
+            if (_btnBack != null)
+            {
+                _btnBack.Enabled = _session.CanGoBack || _session.CanUndoCurrent;
+            }
+            if (_rows.Count == 0 || _session.Index < 0 || _session.Index >= _rows.Count)
             {
                 _lblProgress.Text = "لا يوجد عملاء";
                 _lblName.Text = "";
                 return;
             }
-            if (_index < 0) { _index = 0; }
-            if (_index >= _rows.Count) { _index = _rows.Count - 1; }
+            int index = _session.Index;
 
-            OrderedDictionary row = _rows[_index];
+            OrderedDictionary row = _rows[index];
             string name = CsvUtil.Get(row, "Name", "");
             string nid = CsvUtil.Get(row, "NationalId", "");
             string phone = CsvUtil.Get(row, "Mobile", "");
@@ -396,7 +397,7 @@ namespace RbaUi
             }
             string reject = CsvUtil.Get(row, "سبب الرفض", "RejectReason");
 
-            _lblProgress.Text = "عميل " + (_index + 1) + " من " + _rows.Count +
+            _lblProgress.Text = "عميل " + (index + 1) + " من " + _rows.Count +
                 "  ·  هذه الجلسة " + ClassifiedCount +
                 "  ·  بلا قرار " + CountPending();
             _copyName = (name ?? "").Trim();
@@ -406,22 +407,23 @@ namespace RbaUi
             _lblNid.Text = "الرقم القومي: " + nid;
             _lblPhone.Text = "الموبايل: " + phone;
             _lblAddress.Text = "العنوان: " + (string.IsNullOrWhiteSpace(address) ? "—" : address);
-            _lblStatus.Text = "الحالة الحالية: " + (string.IsNullOrWhiteSpace(status) ? "(لم يُصنَّف — اختر قراراً)" : status);
+            _lblStatus.Text = "الحالة الحالية: " + (string.IsNullOrWhiteSpace(status) ? "(لم يُصنَّف — اختر قراراً)" : status);
             _txtCode12.Text = code12 ?? "";
             SelectRejectReason(reject);
             _txtCode12.Focus();
         }
 
+        // Thin wrapper: the form validates (every MessageBox stays here), the session
+        // composes the notes, writes the sheet and moves on.
         private void Decide(string statusAr, string statusEn, bool requireCode12, bool requireReject)
         {
             if (_rows.Count == 0) { return; }
-            OrderedDictionary row = _rows[_index];
-            string nid = CsvUtil.Get(row, "NationalId", "").Trim();
+            string nid = CsvUtil.Get(_rows[_session.Index], "NationalId", "").Trim();
             if (nid.Length == 0)
             {
                 MessageBox.Show(this, "هذا الصف بلا رقم قومي — تخطّيه.", "تصنيف",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                Advance();
+                RenderDecisionResult(_session.MoveNext());
                 return;
             }
 
@@ -438,11 +440,6 @@ namespace RbaUi
                     _txtCode12.Focus();
                     return;
                 }
-                SheetSync.WriteClientCodes(_sheetPath, nid, code12, code12);
-                SetRow(row, "كود 12", code12);
-                SetRow(row, "CODE12", code12);
-                SetRow(row, "الكود الموحد", code12);
-                SetRow(row, "NIN", code12);
             }
 
             if (requireReject)
@@ -460,51 +457,100 @@ namespace RbaUi
                     else if (_cmbReject != null) { _cmbReject.Focus(); }
                     return;
                 }
-                SetRow(row, "سبب الرفض", reject);
-                SetRow(row, "RejectReason", reject);
             }
 
-            string notes = requireReject ? ("رفض: " + reject) : "تصنيف يدوي";
-            SheetSync.WriteClientStatus(_sheetPath, nid, statusAr, statusEn, notes);
-            SetRow(row, "الحالة", statusAr);
-            SetRow(row, "Status", statusEn);
-
-            ClassifiedCount++;
-            _log("classify " + nid + " → " + statusAr +
-                (requireCode12 ? (" CODE12=" + code12) : "") +
-                (requireReject ? (" reject=" + reject) : ""), "OK");
-            Advance();
+            string decision = requireReject ? "REJECTED" : (requireCode12 ? "PULL" : "NEW");
+            ClassifyResult r = _session.ApplyDecision(statusAr, statusEn, decision, code12, requireCode12, reject);
+            RenderDecisionResult(r);
         }
 
-        private static void SetRow(OrderedDictionary row, string key, string value)
+        // «مسحوب» — the operator pulled this client's code by hand outside the robot.
+        // One YesNo confirm (the row leaves the robot's queue and only the restricted
+        // manual purge can bring it back after a server round-trip); the session then
+        // writes the sheet only — tracking.csv is deliberately untouched.
+        private void MarkPulled()
         {
-            if (row.Contains(key)) { row[key] = value; }
-            else { row.Add(key, value); }
-        }
-
-        private void Advance()
-        {
-            if (_index < _rows.Count - 1)
+            if (_rows.Count == 0) { return; }
+            string nid = CsvUtil.Get(_rows[_session.Index], "NationalId", "").Trim();
+            if (nid.Length == 0)
             {
-                _index++;
-                ShowCurrent();
+                MessageBox.Show(this, "هذا الصف بلا رقم قومي — تخطّيه.", "تصنيف",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                RenderDecisionResult(_session.MoveNext());
                 return;
             }
 
-            int pending = FirstPendingIndex();
-            if (pending >= 0)
+            DialogResult ok = MessageBox.Show(this,
+                "تم سحب كود هذا العميل يدويًا خارج الروبوت؟ لن يعالجه الروبوت بعد الآن.",
+                "مسحوب", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (ok != DialogResult.Yes) { return; }
+
+            string code12 = KycSheetAdapter.DigitsOnly(_txtCode12.Text);
+            ClassifyResult r = _session.MarkPulled(code12, code12.Length > 0);
+            RenderDecisionResult(r);
+        }
+
+        // «رجوع» — undo the last decision (or move back over a skipped row). The
+        // session refuses with Ok=false when there is nothing to undo.
+        private void GoBack()
+        {
+            ClassifyResult r = _session.GoBack();
+            if (!r.Ok)
             {
-                _index = pending;
+                MessageBox.Show(this, r.Note, "تراجع", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            ShowCurrent();
+            if (r.Undone)
+            {
+                _lblStatus.Text = "تم التراجع عن قرار «" + LabelAr(r.Decision) + "» — اختر القرار الصحيح";
+            }
+        }
+
+        // Arabic label of a session decision label, for the undo status line only —
+        // log lines keep the session's own formats, UI strings stay Arabic.
+        private static string LabelAr(string decision)
+        {
+            if (decision == "NEW") { return "جديد"; }
+            if (decision == "PULL") { return "سحب"; }
+            if (decision == "REJECTED") { return "مرفوض"; }
+            if (decision == "PULLED") { return "مسحوب"; }
+            return decision != null ? decision : "";
+        }
+
+        // Shared rendering of one session result for the decision buttons and
+        // «تخطي الحالي»: failure -> the session's Arabic note (nothing moved),
+        // success -> re-render, the jump MessageBox on Wrapped, and on End either
+        // the stay-open state (undoable decisions exist) or the usual close.
+        private void RenderDecisionResult(ClassifyResult r)
+        {
+            if (r == null) { return; }
+            if (!r.Ok)
+            {
+                MessageBox.Show(this, r.Note, "تصنيف", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 ShowCurrent();
+                return;
+            }
+            ShowCurrent();
+            if (r.Wrapped)
+            {
                 MessageBox.Show(this,
                     "خلصت الشيت وفي " + CountPending() + " بلا قرار — رجوع لأول صف فاضي.",
                     "استعلام", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
             }
-
-            _finished = true;
-            DialogResult = DialogResult.OK;
-            Close();
+            else if (r.End)
+            {
+                if (_session.ClassifiedCount > 0)
+                {
+                    // Stay open on the last row — «رجوع» can undo the last decision.
+                    _lblStatus.Text = "انتهى الشيت — «رجوع» للتراجع عن آخر قرار، أو «إنهاء التصنيف» للإغلاق";
+                }
+                else
+                {
+                    DialogResult = DialogResult.OK;
+                    Close();
+                }
+            }
         }
     }
 }

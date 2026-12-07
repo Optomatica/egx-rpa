@@ -374,6 +374,65 @@ namespace RbaCore
             return ur;
         }
 
+        // Write a saved snapshot of the 12 result columns back onto the working sheet,
+        // including empty values — the undo path of the classify dialog. Runs under
+        // SheetLock like every writer; never stamps آخر تحديث itself (the snapshot carries it).
+        public static SheetUpdateResult RestoreClientResult(
+            string sheetPath, string nationalId, string rowKey, OrderedDictionary resultValues)
+        {
+            lock (SheetLock)
+            {
+                SheetUpdateResult ur = new SheetUpdateResult();
+                if (string.IsNullOrWhiteSpace(sheetPath) || !File.Exists(sheetPath))
+                {
+                    return ur;
+                }
+                string key = rowKey != null ? rowKey.Trim() : "";
+                SheetImportResult sheet = ImportClientSheet(sheetPath);
+                ur.Path = sheet.Path;
+                for (int i = 0; i < sheet.Rows.Count; i++)
+                {
+                    OrderedDictionary row = sheet.Rows[i];
+                    // PersistSheet builds the CSV column list from Rows[0].Keys, so every
+                    // imported row must carry the result columns before the match loop —
+                    // exactly like WriteClientStatusLocked.
+                    EnsureResultColumns(row);
+                    bool match;
+                    if (key.StartsWith("R:", StringComparison.Ordinal))
+                    {
+                        // RowId-scoped: never touch a row owned by another key (e.g. a
+                        // same-NID twin the periodic server merge appended).
+                        match = string.Equals(
+                            CsvUtil.Get(row, KycSheetAdapter.RowIdColumn, "").Trim(),
+                            key.Substring(2), StringComparison.OrdinalIgnoreCase);
+                    }
+                    else
+                    {
+                        match = SameNationalId(FindNationalId(row), nationalId);
+                    }
+                    if (!match) { continue; }
+                    if (resultValues != null)
+                    {
+                        foreach (object k in resultValues.Keys)
+                        {
+                            string col = k as string;
+                            if (string.IsNullOrEmpty(col)) { continue; }
+                            object v = resultValues[col];
+                            string value = v != null ? v.ToString() : "";
+                            // Empty values are written too — this is why the dedicated
+                            // helper exists; WriteClientStatus never writes empty values.
+                            if (row.Contains(col)) { row[col] = value; }
+                            else { row.Add(col, value); }
+                        }
+                    }
+                    ur.Updated++;
+                }
+                ur.Unmatched = ur.Updated > 0 ? 0 : 1;
+                if (ur.Updated > 0) { PersistSheet(sheet); }
+                return ur;
+            }
+        }
+
         private static void EnsureResultColumns(OrderedDictionary row)
         {
             for (int c = 0; c < ResultArabic.Length; c++)
