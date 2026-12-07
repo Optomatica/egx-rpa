@@ -100,7 +100,7 @@ sequenceDiagram
   - **جديد / سحب / مرفوض** — the operator decisions; سحب requires a code (any number of digits), رفض requires a reason.  
   - **مسحوب — تم سحب الكود يدويًا خارج الروبوت**: the client's codes were pulled by hand outside the robot, after a Yes/No confirm. It is a sheet-only fact (الحالة=«سحب أكواد», Status=CODES_PULLED, ملاحظات «مسحوب يدويًا», codes written only when typed): `tracking.csv` is **not** touched, the robot then skips the row (`IsAlreadyProcessed`), and only the restricted manual purge («تنظيف الصفوف المسحوبة») may remove it later under its age rules.  
   - **رجوع** — undo: clears the last decision by restoring the row's 12-column pre-session snapshot exactly — empty values included and the original آخر تحديث, never re-stamped — or moves back over a skipped row without touching the sheet. The restore matches by RowId first, then by national id, so it can never touch a same-NID twin appended by the periodic server refresh.  
-  - **End of sheet** — the dialog stays open while this session has decisions («رجوع» can still undo the last one); «إنهاء التصنيف» closes it. With no session decisions it closes immediately, as before.  
+  - **End of sheet** — when the last row is left and nothing is pending, the dialog closes immediately and the flow proceeds, as before; «رجوع» covers every decision taken before that last one.  
 - **تكويد** — run Coding against already classified rows.
 
 ---

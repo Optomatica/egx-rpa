@@ -65,8 +65,9 @@ namespace RbaCore
         private bool _finished;
         private int _classifiedCount;
         // The shown row carries the decision recorded MOST RECENTLY and no move has
-        // happened since (the end-of-sheet stay-open state, or a status write that
-        // failed after the codes landed). Only then does «رجوع» undo it in place.
+        // happened since (a status write that failed after the codes landed; the
+        // session also keeps the rule for its end-of-sheet state, although the dialog
+        // closes there). Only then does «رجوع» undo it in place.
         // A forward move onto a row with an OLDER decision clears the flag: رجوع
         // then returns to the previous record instead of undoing that older one.
         private bool _decidedOnTip;

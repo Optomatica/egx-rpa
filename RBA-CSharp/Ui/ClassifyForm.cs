@@ -520,8 +520,8 @@ namespace RbaUi
 
         // Shared rendering of one session result for the decision buttons and
         // «تخطي الحالي»: failure -> the session's Arabic note (nothing moved),
-        // success -> re-render, the jump MessageBox on Wrapped, and on End either
-        // the stay-open state (undoable decisions exist) or the usual close.
+        // success -> re-render, the jump MessageBox on Wrapped, and on End the dialog
+        // closes at once (the flow proceeds) — exactly as before «رجوع» existed.
         private void RenderDecisionResult(ClassifyResult r)
         {
             if (r == null) { return; }
@@ -531,25 +531,22 @@ namespace RbaUi
                 ShowCurrent();
                 return;
             }
+            if (r.End)
+            {
+                // Last row left and nothing pending: close immediately so استعلام /
+                // تكويد carry on — never park the robot on an open dialog. «رجوع»
+                // covers every decision before this last one; the last row's decision
+                // can still be changed on the next استعلام (it is shown with its status).
+                DialogResult = DialogResult.OK;
+                Close();
+                return;
+            }
             ShowCurrent();
             if (r.Wrapped)
             {
                 MessageBox.Show(this,
                     "خلصت الشيت وفي " + CountPending() + " بلا قرار — رجوع لأول صف فاضي.",
                     "استعلام", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-            else if (r.End)
-            {
-                if (_session.ClassifiedCount > 0)
-                {
-                    // Stay open on the last row — «رجوع» can undo the last decision.
-                    _lblStatus.Text = "انتهى الشيت — «رجوع» للتراجع عن آخر قرار، أو «إنهاء التصنيف» للإغلاق";
-                }
-                else
-                {
-                    DialogResult = DialogResult.OK;
-                    Close();
-                }
             }
         }
     }
