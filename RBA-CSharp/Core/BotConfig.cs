@@ -80,7 +80,9 @@ namespace RbaCore
         public int SheetRefreshMinutes = 15;
         // «تنظيف الصفوف المسحوبة» removes a CODES_PULLED row only when it was pulled at
         // least this many days ago: the KYC side reads results back from customer_kyc.csv,
-        // and a row removed before that read is a result nobody saw. 0 = no minimum.
+        // and a row removed before that read is a result nobody saw.
+        // Never below 1 day: a loaded value under 1 (0 was once "no minimum") falls back
+        // to the default, and SheetPurge.Plan clamps whatever value reaches it.
         public const int DefaultPurgeMinAgeDays = 2;
         public int PurgeMinAgeDays = DefaultPurgeMinAgeDays;
     }
@@ -425,7 +427,7 @@ namespace RbaCore
             s.SheetRefreshMinutes = ExtractInt(json, "sheetRefreshMinutes", s.SheetRefreshMinutes);
             if (s.SheetRefreshMinutes < 0 || s.SheetRefreshMinutes > 1440) { s.SheetRefreshMinutes = 15; }
             s.PurgeMinAgeDays = ExtractInt(json, "purgeMinAgeDays", s.PurgeMinAgeDays);
-            if (s.PurgeMinAgeDays < 0 || s.PurgeMinAgeDays > 365) { s.PurgeMinAgeDays = BotSettings.DefaultPurgeMinAgeDays; }
+            if (s.PurgeMinAgeDays < 1 || s.PurgeMinAgeDays > 365) { s.PurgeMinAgeDays = BotSettings.DefaultPurgeMinAgeDays; }
             ActionPace.Normalize(s);
         }
 

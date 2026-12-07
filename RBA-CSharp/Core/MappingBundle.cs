@@ -556,7 +556,8 @@ namespace RbaCore
             if (d.ContainsKey("afterSaveMs")) { s.AfterSaveMs = ToInt(d["afterSaveMs"], s.AfterSaveMs); }
             if (d.ContainsKey("sheetRefreshMinutes")) { s.SheetRefreshMinutes = ToInt(d["sheetRefreshMinutes"], s.SheetRefreshMinutes); }
             if (d.ContainsKey("purgeMinAgeDays")) { s.PurgeMinAgeDays = ToInt(d["purgeMinAgeDays"], s.PurgeMinAgeDays); }
-            if (s.PurgeMinAgeDays < 0 || s.PurgeMinAgeDays > 365) { s.PurgeMinAgeDays = BotSettings.DefaultPurgeMinAgeDays; }
+            // The floor is 1 day — a pulled row is never purged the day it was pulled.
+            if (s.PurgeMinAgeDays < 1 || s.PurgeMinAgeDays > 365) { s.PurgeMinAgeDays = BotSettings.DefaultPurgeMinAgeDays; }
             ActionPace.Normalize(s);
             return s;
         }

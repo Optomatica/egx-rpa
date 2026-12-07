@@ -414,7 +414,7 @@ namespace RbaUi
             // «تنظيف الصفوف المسحوبة»: a pulled row may leave the sheet only this many
             // days after its codes were pulled (the KYC side reads them back from it).
             _numPurgeAge = new NumericUpDown();
-            _numPurgeAge.Minimum = 0;
+            _numPurgeAge.Minimum = 1;   // a pulled row is kept at least one day
             _numPurgeAge.Maximum = 365;
             _numPurgeAge.Value = BotSettings.DefaultPurgeMinAgeDays;
             AddSettingsLabeledControl(canvas, "حذف المسحوب بعد (يوم)", _numPurgeAge, ref y, 90, left, labelW, fieldX, rowH);

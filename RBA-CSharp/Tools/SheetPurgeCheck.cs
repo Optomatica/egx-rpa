@@ -62,6 +62,7 @@ namespace RpaTools
                 Scenario_DuplicateRowId(root);
                 Scenario_InventoryFilter(root);
                 Scenario_NoDocsRoot(root);
+                Scenario_MinAgeFloor(root);
             }
             catch (Exception ex)
             {
@@ -220,7 +221,7 @@ namespace RpaTools
         private static Lab Scenario_FetchFirstDeliveredOnly(string root)
         {
             Console.WriteLine("== fetch first; only DELIVERED CODES_PULLED rows go; folders follow ==");
-            Lab l = NewLab(root, "main", 6, 0);
+            Lab l = NewLab(root, "main", 6, 1);
             MakeDocs(l.Docs, Nid(1), "jpg");
             MakeDocs(l.Docs, Nid(2), "jpg");
             MakeDocs(l.Docs, Nid(3), "jpg");
@@ -239,6 +240,14 @@ namespace RpaTools
             SheetSync.WriteClientCodes(l.Working, Nid(6), Code(99), Code(99));   // server has another code
             MarkPulled(l, 2, Code(2), false);                  // pulled here, never pushed (last: no push after)
             AppendServerRows(l, 7, 8);                         // the export adds two clients
+
+            // The floor is 1 day, so a just-now stamp is too recent: backdate the pull
+            // stamps on the working sheet only — no push, so row 2 (pulled, never
+            // pushed) stays undelivered. Delivery never looks at stamps anyway.
+            SetStamp(l, Nid(1), DateTime.Now.AddDays(-2), false);
+            SetStamp(l, Nid(2), DateTime.Now.AddDays(-2), false);
+            SetStamp(l, Nid(4), DateTime.Now.AddDays(-2), false);
+            SetStamp(l, Nid(6), DateTime.Now.AddDays(-2), false);
 
             PurgePlan p = SheetPurge.Plan(l.Cfg, _log);
             Check(p.Ok, "plan ok (" + p.Note + ")");
@@ -312,11 +321,13 @@ namespace RpaTools
         private static void Scenario_Rollback(string root)
         {
             Console.WriteLine("== push cannot write the server copy → sheet restored, nothing deleted ==");
-            Lab l = NewLab(root, "rollback", 4, 0);
+            Lab l = NewLab(root, "rollback", 4, 1);
             MakeDocs(l.Docs, Nid(1), "jpg");
             MakeDocs(l.Docs, Nid(2), "jpg");
             MarkPulled(l, 1, Code(1), true);
             MarkPulled(l, 2, Code(2), true);
+            SetStamp(l, Nid(1), DateTime.Now.AddDays(-2), false);
+            SetStamp(l, Nid(2), DateTime.Now.AddDays(-2), false);
             PurgePlan p = SheetPurge.Plan(l.Cfg, _log);
             Check(p.Ok && p.RemovableRows == 2, "plan: 2 removable");
 
@@ -370,8 +381,8 @@ namespace RpaTools
             Lab l = NewLab(root, "age", 3, 7);
             MarkPulled(l, 1, Code(1), true);
             MarkPulled(l, 2, Code(2), true);
-            SetStamp(l, Nid(1), DateTime.Now.AddDays(-10));
-            SetStamp(l, Nid(2), DateTime.Now.AddHours(-3));
+            SetStamp(l, Nid(1), DateTime.Now.AddDays(-10), true);
+            SetStamp(l, Nid(2), DateTime.Now.AddHours(-3), true);
             PurgePlan p = SheetPurge.Plan(l.Cfg, _log);
             Check(p.Ok && p.MinAgeDays == 7, "plan carries the configured minimum age");
             Check(p.RemovableRows == 1 && p.TooRecentRows == 1, "1 removable (10 days old), 1 too recent (3 hours) (got " +
@@ -380,7 +391,11 @@ namespace RpaTools
             Check(r.Ok && SameSet(Nids(l.Working), new List<string> { Nid(2), Nid(3) }), "only the old row left the sheet");
         }
 
-        private static void SetStamp(Lab l, string nid, DateTime when)
+        // Rewrite the pull stamp. push=true also pushes the working sheet (as the age
+        // scenario does, to keep the server copy in step); push=false backdates the
+        // working sheet only — enough for Plan, which reads the age from the working
+        // sheet, and safe because delivery never looks at stamps.
+        private static void SetStamp(Lab l, string nid, DateTime when, bool push)
         {
             string[] header = SheetSync.ReadHeader(l.Working);
             List<OrderedDictionary> rows = CsvUtil.ReadCsv(l.Working);
@@ -392,7 +407,7 @@ namespace RpaTools
                 rows[i]["آخر تحديث"] = stamp;
             }
             CsvUtil.WriteCsv(l.Working, header, rows);
-            SftpInbox.PushSheetToInbox(l.Cfg, l.Working, _log);
+            if (push) { SftpInbox.PushSheetToInbox(l.Cfg, l.Working, _log); }
         }
 
         // -------------------------------------------------------------------- 5. guards
@@ -419,7 +434,7 @@ namespace RpaTools
         private static void Scenario_DuplicateRowId(string root)
         {
             Console.WriteLine("== a duplicate RowId on a row that is NOT pulled stays, with its folder ==");
-            Lab l = NewLab(root, "dup", 3, 0);
+            Lab l = NewLab(root, "dup", 3, 1);
             MakeDocs(l.Docs, Nid(2), "jpg");
             MakeDocs(l.Docs, Nid(5), "jpg");
             string[] header = SheetSync.ReadHeader(l.Working);
@@ -435,6 +450,7 @@ namespace RpaTools
             CsvUtil.WriteCsv(l.Working, header, rows);
             SftpInbox.PushSheetToInbox(l.Cfg, l.Working, _log);
             MarkPulled(l, 2, Code(2), true);
+            SetStamp(l, Nid(2), DateTime.Now.AddDays(-2), false);   // over the 1-day floor
             Check(CsvUtil.Get(CsvUtil.ReadCsv(l.Working)[3], "Status", "") == "NEW", "duplicate RowId 2 with NID 5 is NEW");
 
             PurgePlan p = SheetPurge.Plan(l.Cfg, _log);
@@ -491,8 +507,9 @@ namespace RpaTools
         private static void Scenario_NoDocsRoot(string root)
         {
             Console.WriteLine("== no docs root: rows go, folders are not touched ==");
-            Lab l = NewLab(root, "nodocs", 3, 0);
+            Lab l = NewLab(root, "nodocs", 3, 1);
             MarkPulled(l, 1, Code(1), true);
+            SetStamp(l, Nid(1), DateTime.Now.AddDays(-2), false);   // over the 1-day floor
             l.Cfg.ScansRoot = "";
             SftpInbox.LastDocsRoot = "";
             PurgePlan p = SheetPurge.Plan(l.Cfg, _log);
@@ -500,6 +517,35 @@ namespace RpaTools
             PurgeResult r = SheetPurge.Execute(p, l.Cfg, _log, null);
             Check(r.Ok && r.RemovedRows == 1 && r.LocalFoldersDeleted == 0, "row removed, no folder touched");
             Check(CsvUtil.Get(CsvUtil.ReadCsv(r.AuditPath)[0], "LocalDocs", "") == SheetPurge.DocsNone, "audit says: no local docs root");
+        }
+
+        // ------------------------------------ 9. the minimum age never goes below 1 day
+
+        private static void Scenario_MinAgeFloor(string root)
+        {
+            Console.WriteLine("== purgeMinAgeDays below 1 is a misconfiguration, not a faster purge ==");
+            Lab l = NewLab(root, "floor", 2, 0);               // 0 meant "no minimum" once — never now
+            MarkPulled(l, 1, Code(1), true);
+            PurgePlan p = SheetPurge.Plan(l.Cfg, _log);
+            Check(p.Ok && p.MinAgeDays == 1, "plan clamps a 0-day minimum to 1 (got " + p.MinAgeDays + ")");
+            Check(p.RemovableRows == 0 && p.TooRecentRows == 1,
+                "the just-pulled row is too recent — nothing removable (got " + p.RemovableRows + "/" + p.TooRecentRows + ")");
+            p.Release();
+
+            // The loader refuses it too: settings.json with 0 or a negative falls back to
+            // the default; 1 itself is accepted.
+            WriteAll(Path.Combine(l.Cfg.ConfigDir, "settings.json"), "{ \"purgeMinAgeDays\": 0 }");
+            BotConfig loaded = BotConfig.Load(l.Cfg.BaseDir);
+            Check(loaded.Settings.PurgeMinAgeDays == BotSettings.DefaultPurgeMinAgeDays,
+                "load: purgeMinAgeDays 0 → default " + BotSettings.DefaultPurgeMinAgeDays + " (got " + loaded.Settings.PurgeMinAgeDays + ")");
+            WriteAll(Path.Combine(l.Cfg.ConfigDir, "settings.json"), "{ \"purgeMinAgeDays\": -3 }");
+            loaded = BotConfig.Load(l.Cfg.BaseDir);
+            Check(loaded.Settings.PurgeMinAgeDays == BotSettings.DefaultPurgeMinAgeDays,
+                "load: purgeMinAgeDays -3 → default (got " + loaded.Settings.PurgeMinAgeDays + ")");
+            WriteAll(Path.Combine(l.Cfg.ConfigDir, "settings.json"), "{ \"purgeMinAgeDays\": 1 }");
+            loaded = BotConfig.Load(l.Cfg.BaseDir);
+            Check(loaded.Settings.PurgeMinAgeDays == 1,
+                "load: purgeMinAgeDays 1 is accepted (got " + loaded.Settings.PurgeMinAgeDays + ")");
         }
     }
 }

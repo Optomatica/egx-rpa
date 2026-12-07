@@ -208,7 +208,7 @@ Without a good map, fill will miss controls and waste time on retries.
 | Stamp + two signatures | Overlays composed onto every KYC image |
 | Image width | Resize after sync (default 1100) |
 | **Fill pace (ms)** | Speed vs stability — defaults stay safe for VB6 |
-| **حذف المسحوب بعد (يوم)** | «تنظيف الصفوف المسحوبة» may remove a pulled row only this many days after its codes were pulled (default 7; the KYC side reads results back from the sheet) |
+| **حذف المسحوب بعد (يوم)** | «تنظيف الصفوف المسحوبة» may remove a pulled row only this many days after its codes were pulled (default 2, at least 1 day; the KYC side reads results back from the sheet) |
 
 Fill-pace defaults (do not lower blindly):
 

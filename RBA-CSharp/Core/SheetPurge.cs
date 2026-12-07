@@ -135,7 +135,9 @@ namespace RbaCore
             PurgePlan p = new PurgePlan();
             if (cfg == null) { p.Note = "missing config"; return p; }
             p.RemoteMode = SftpInbox.UsesRemoteCli(cfg);
-            p.MinAgeDays = cfg.Settings != null ? cfg.Settings.PurgeMinAgeDays : BotSettings.DefaultPurgeMinAgeDays;
+            // Floor of 1 day, whatever reached us: configs under 1 are refused at load
+            // (BotConfig / MappingBundle), this covers a value set in memory directly.
+            p.MinAgeDays = Math.Max(1, cfg.Settings != null ? cfg.Settings.PurgeMinAgeDays : BotSettings.DefaultPurgeMinAgeDays);
             try
             {
                 p.WorkingSheet = ResolveWorkingSheet(cfg);
